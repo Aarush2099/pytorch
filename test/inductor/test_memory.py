@@ -8,6 +8,7 @@ import torch
 from torch._C import FileCheck
 from torch._dynamo.utils import same
 from torch._inductor import config, memory
+from torch._inductor.choices import InductorChoices
 from torch._inductor.dependencies import StarDep, WeakDep
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import contains_collective, run_and_get_triton_code
@@ -98,6 +99,18 @@ class Foo(torch.nn.Module):
 class TestOperatorReorderForPeakMemory(TestCase):
     def setUp(self):
         super().setUp()
+
+        # The expected buffer order assumes the reduction over 20480 elements is
+        # split. Blackwell (sm100+) raises the no-split threshold to 32768, which
+        # removes the split and changes the generated buffers, so pin the
+        # pre-Blackwell threshold.
+        patcher = mock.patch.object(
+            InductorChoices,
+            "_inner_reduction_no_split_threshold",
+            return_value=8192,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
         self.model = Foo().to(GPU_TYPE)
         M = 4096 if torch.version.hip is not None else 2048
