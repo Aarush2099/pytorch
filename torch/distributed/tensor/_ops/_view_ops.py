@@ -1088,11 +1088,11 @@ class _ViewShardingPropagator:
         flatten_start: int,
         flatten_end: int,
     ) -> bool:
-        """Check if no later mesh dim shards a dim within the flatten range at or above this one.
+        r"""Check for no later shard of this or a later dim in the flatten group.
 
-        Uneven sharding on dim d breaks stride computation for all earlier dims
-        that flatten together with d. Only dims within [flatten_start, flatten_end)
-        matter; shards on dims outside the flatten range are independent.
+        The flatten rewrite calls this for the group's last input dim, where
+        only a later shard of that same input dim prevents the exemption.
+        Shards outside [flatten_start, flatten_end) are independent.
 
         Requires: placements[mesh_dim] must be Shard or _StridedShard.
         """
@@ -1264,21 +1264,22 @@ class _ViewShardingPropagator:
                         f"input_shape={self.global_input_shape}, rule={self.rule}."
                     )
             output_placement = _StridedShard(tgt_shard_dim, split_factor=split_factor)
-        # Uneven sharding on a non-last flatten dim breaks _StridedShard:
-        # split_factor (number of groups) must be the same on all devices,
-        # but uneven division of a non-last dim makes group count vary.
-        # E.g. [3,4]→[12] Shard(0) mesh=2: device 0 has 2 groups of 4,
-        # device 1 has 1 group of 4 — no consistent split_factor.
-        # The last dim is exempt: only group *size* varies, not count.
+        # Non-last dims of a flatten group must shard evenly on every mesh axis.
+        # For [6, 4] -> [24] with [Shard(0), Shard(0)] on mesh [2, 2],
+        # the second axis splits 3 rows into 2 and 1, giving 8 and 4 values
+        # instead of the 6 and 6 required by nested Shard(0) on the output.
+        # Only the group's last input dim on its final sharding axis is exempt.
         flatten_end = last_dim.input_dim + 1
-        if local_tensor_shapes[p.dim] % self.mesh_sizes[
-            mesh_dim
-        ] != 0 and not self._is_last_shard_in_flatten_range(
-            mesh_dim, placements, input_start_idx, flatten_end
+        if local_tensor_shapes[p.dim] % self.mesh_sizes[mesh_dim] != 0 and (
+            p.dim != last_dim.input_dim
+            or not self._is_last_shard_in_flatten_range(
+                mesh_dim, placements, input_start_idx, flatten_end
+            )
         ):
             raise RuntimeError(
                 f"Cannot shard unevenly distributed tensor: "
-                f"dimension {p.dim} (size {local_tensor_shapes[p.dim]}) "
+                f"dimension {p.dim} (local size {local_tensor_shapes[p.dim]} "
+                "after earlier mesh dimensions) "
                 f"is not evenly divisible by mesh dimension "
                 f"{mesh_dim} (size {self.mesh_sizes[mesh_dim]}). "
                 f"Please redistribute the tensor before this operation."
