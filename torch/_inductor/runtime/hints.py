@@ -54,7 +54,7 @@ def mix_order_reduction_max_num_stages(
 def mix_order_reduction_xblock(
     rsplit_size: int, rnumel_hint: int, min_xblock: int = 1
 ) -> int:
-    """XBLOCK of a mix-order reduction: the rows one row-loop iteration handles."""
+    """Return the default XBLOCK, the rows one row-loop step handles."""
     xblock = max(rsplit_size // 32, 4 if rnumel_hint <= 512 else 1, min_xblock)
     xblock = 1 << (min(xblock, TRITON_MAX_MIX_ORDER_XBLOCK).bit_length() - 1)
     while rsplit_size % xblock != 0:

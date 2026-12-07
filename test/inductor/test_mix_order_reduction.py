@@ -2115,7 +2115,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         B, G, _ = shape
         if G == 1:
             self.assertNotIn("mix_order_row_groups", kernel)
-            # only row-group kernels load values before the row loop
+            # Only row-group kernels hoist loads.
             self.assertNotIn("tl.load(", kernel.split("for _ in tl.range(")[0])
         else:
             self.assertIn(f"'mix_order_row_groups': {G}", kernel)
@@ -2131,8 +2131,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertEqual(kernel.count("tl.store(ws_ptr"), 1 + bias)
 
     def test_row_groups_load_before_row_loop(self):
-        # The group index and weight row go before the row loop, the weight
-        # without the row mask (live: B is odd); a per-batch scale stays in it.
+        # The group index and weight row move before the row loop. The weight load
+        # has no row mask (B is odd). The per-batch scale stays in the loop.
         B, G, F = 8191, 18, 128
 
         def f(x, w, s, dy):
@@ -2158,14 +2158,14 @@ class MixOrderReductionRowGroupsTest(TestBase):
         "case, hoisted",
         (
             ("cat", 0),  # ops.masked loads stay in the row loop
-            ("gather", 1),  # so do indirect loads, but not their indices
+            ("gather", 1),  # Indirect loads stay too. Their indices move.
             ("group_gather", 1),
-            # A program's rows are G = 18 apart, so a scale indexed by
-            # (row // d) % l goes before the loop only if d * l divides G.
+            # A program's rows are G = 18 apart. A scale indexed by row % k moves
+            # only if k divides G.
             ("rows_mod_6", 2),
             ("rows_mod_4", 1),
             ("batch_dim", 1),
-            ("shared", 2),  # a shared [F] scale, with one or two loop steps
+            ("shared", 2),  # A shared [F] scale.
         ),
     )
     def test_row_groups_load_in_row_loop(self, case, hoisted):
@@ -2203,7 +2203,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         before = kernel.split("for _ in tl.range(")[0]
         self.assertEqual(before.count("tl.load("), hoisted)
         self.assertEqual("tl.broadcast_to(r0_" in before, case in ("gather", "shared"))
-        # and the group index
+        # The group index moves too.
         self.assertIn(f"broadcast_to((xoffset % {G})", before)
 
     @parametrize("split, xblock", ((128, 0), (128, 1), (64, 0)))
@@ -2850,8 +2850,8 @@ class ReductionRunLoadTest(TestBase):
     @parametrize("scale_shape", ("row", "group", "shared"))
     @inductor_config.patch("triton.mix_order_reduction_row_groups", True)
     def test_row_groups(self, scale_shape):
-        # x scaled per run of 32: a per-row scale is loaded in the row loop, a
-        # per-group or shared one loaded and expanded once before it.
+        # x is scaled per run of 32. A per-row scale loads in the loop. A per-group
+        # or shared one loads and expands once before it.
         def f(x, w, dy, scale):
             B, G, F = x.shape
             xs = (x.view(B, G, F // 32, 32) * scale[..., None]).view(B, G, F)

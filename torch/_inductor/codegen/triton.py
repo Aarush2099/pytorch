@@ -5150,12 +5150,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         return xblock * rblock <= self.HOIST_MAX_TILE
 
     def _is_mix_order_row_invariant(self, entry: IterationRangesEntry) -> bool:
-        """Whether a mix-order x variable is the same on every lane and every row.
+        """Return whether x variable ``entry`` is the same on all rows of a program.
 
-        A program's lanes are G rows apart and each row-loop step advances
-        ``xindex`` by a multiple of G, so ``ModularIndexing(xindex, d, l)`` with
-        ``d * l`` dividing G keeps its first-row value, ``(xoffset // d) % l``,
-        on all the program's rows, including lanes past the last row.
+        Lanes are G rows apart, and each row-loop step advances ``xindex`` by a
+        multiple of G. So ``ModularIndexing(xindex, d, l)`` with ``d * l`` dividing G
+        keeps its first-row value ``(xoffset // d) % l``, also on lanes past the last
+        row.
         """
         expr = entry.expr
         return (
@@ -5169,21 +5169,18 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def _mix_order_hoisted_indexing(
         self, name: str, indexing: IndexingOptions
     ) -> IndexingOptions | None:
-        """Return the indexing that loads name once before the row loop, or None.
+        """Return the indexing to load ``name`` once before the row loop, or None.
 
-        A direct load whose x variables are all row-invariant (e.g. the group's
-        weight row) reads the same values on every row-loop step, and Triton's LICM
-        moves no load out of a loop that stores. Loads of a buffer the kernel
-        stores hit the store cache. The hoisted load drops the row mask, which
-        reductions, stores and partials keep.
+        A direct load whose x variables are all row-invariant, such as a group's weight
+        row, reads the same values in every row-loop step. Triton does not move loads
+        out of a loop that stores. The hoisted load has no row mask. Lanes past the last
+        row read valid group values, and stores and partial sums still apply the mask.
         """
         if (
             not self._mix_order_hoists_row_invariants()
             or indexing.has_indirect()
             or indexing.has_tmpmask()
-            # Unreachable today (fused mutations and in-place reuse read only at
-            # the written index, which depends on the row), but a value the loop
-            # overwrites must never be loaded once before it.
+            # The row loop may overwrite these buffers. No known graph reaches this.
             or name in self.mutations
             or name in self.args.inplace_buffers
         ):
@@ -5198,11 +5195,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         xmask = self.range_trees[0].mask_name()
         mask_vars = OrderedSet(m for m in indexing.mask_vars if m != xmask)
         if row_group or not indexing.has_rindex():
-            # already in the loop's shape
+            # The load already has the loop's shape.
             return dataclasses.replace(indexing, mask_vars=mask_vars)
-        # Other values of the reduction index alone get a tile-shaped pointer: a
-        # direct [1, R0_BLOCK] load took its own layout, which the loop converted
-        # bf16 tiles to (slower, measured without row groups).
+        # Load an r0-only value with a tile-shaped pointer. A [1, R0_BLOCK] load
+        # gets its own layout, and converting bf16 tiles to it was slower.
         shape = self.dense_size_list()
         shape_str = f"[{', '.join(map(str, shape))}]"
         return dataclasses.replace(
@@ -5806,8 +5802,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             if self._has_stride1_on_rdim(indexing.index):
                 self.has_load_with_contiguous_rdim = True
             hoisted = self._mix_order_hoisted_indexing(name, indexing)
-        # A load before the row loop keeps the in-loop masks on its result, which
-        # consumers use for the masks of indirect loads and to infer block shapes.
+        # Consumers such as indirect loads keep the masks the load had in the loop.
         result_mask_vars = indexing.mask_vars
         if hoisted is not None:
             indexing = hoisted
@@ -9134,8 +9129,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             and self._mix_order_hoists_row_invariants()
             and self._is_mix_order_row_invariant(entry)
         ):
-            # Once before the row loop, from the program's first row, so that
-            # Triton also sees it is the same on every lane.
+            # Compute it once before the row loop from xoffset, so Triton sees one
+            # value on all lanes.
             root = entry.root
             expr = entry.expr.subs(
                 root.index_sym(), TritonSymbols.get_block_offset(root)
