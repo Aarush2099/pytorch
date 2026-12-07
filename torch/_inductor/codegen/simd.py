@@ -3826,8 +3826,8 @@ class SIMDScheduling(BaseScheduling):
         kernel_features,
         split_size,
         *,
-        row_groups: int,
-        forwarded: OrderedSet[str],
+        row_groups: int = 1,
+        forwarded: OrderedSet[str] | None = None,
     ) -> TritonKernel:
         numel, rnumel = kernel_features.numel, kernel_features.reduction_numel
         kernel = cast(
@@ -3845,7 +3845,7 @@ class SIMDScheduling(BaseScheduling):
             )[0],
         )
         kernel.rsplit_size = split_size
-        kernel.forwarded_buffers = forwarded
+        kernel.forwarded_buffers = forwarded or OrderedSet()
         if not kernel.persistent_reduction:
             raise AssertionError("expected kernel.persistent_reduction")
         if not kernel.mix_order_reduction:
