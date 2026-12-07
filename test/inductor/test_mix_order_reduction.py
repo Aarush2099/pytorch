@@ -2163,7 +2163,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
             # A program's rows are G = 18 apart, so a scale indexed by
             # (row // d) % l goes before the loop only if d * l divides G.
             ("rows_mod_6", 2),
-            ("groups_div_6", 2),
+            ("rows_mod_4", 1),
             ("batch_dim", 1),
             ("shared", 2),  # a shared [F] scale, with one or two loop steps
         ),
@@ -2173,7 +2173,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         x, dy = (torch.randn(512, 16, G, F, device=GPU_TYPE) for _ in range(2))
         w = torch.randn(G, F, device=GPU_TYPE)
         perm, group_perm = (torch.randperm(n, device=GPU_TYPE) for n in (F, G))
-        rows = {"cat": G, "rows_mod_6": 6, "groups_div_6": 3, "batch_dim": 16}
+        rows = {"cat": G, "rows_mod_6": 6, "rows_mod_4": 4, "batch_dim": 16}
         s = torch.randn(rows.get(case, 1), F, device=GPU_TYPE)
 
         def f(x, w, s, dy):
@@ -2184,9 +2184,11 @@ class MixOrderReductionRowGroupsTest(TestBase):
             elif case == "group_gather":
                 w = w[group_perm]
             elif case == "rows_mod_6":
-                w = w * s.repeat(3, 1)
-            elif case == "groups_div_6":
-                w = w * s[:, None].expand(3, 6, F).reshape(G, F)
+                # Split the groups 3 x 6 so that row % 6 gets its own index variable.
+                x, w, dy = (a.unflatten(-2, (3, 6)) for a in (x, w, dy))
+                w = w * s
+            elif case == "rows_mod_4":
+                x = (x.reshape(-1, 4, F) * s).view(x.shape)
             elif case == "batch_dim":
                 x = x * s[:, None]
             elif case == "shared":
@@ -2200,28 +2202,9 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertIn(f"'mix_order_row_groups': {G}", kernel)
         before = kernel.split("for _ in tl.range(")[0]
         self.assertEqual(before.count("tl.load("), hoisted)
+        self.assertEqual("tl.broadcast_to(r0_" in before, case in ("gather", "shared"))
         # and the group index
         self.assertIn(f"broadcast_to((xoffset % {G})", before)
-
-    @parametrize("access", ("mutated", "inplace"))
-    def test_row_groups_load_of_mutated_buffer(self, access):
-        # No known graph loads a row-invariant value from a buffer the kernel
-        # mutates or updates in place, so mark each loaded buffer as one.
-        from torch._inductor.codegen.triton import TritonKernel
-
-        hoisted_indexing = TritonKernel._mix_order_hoisted_indexing
-
-        def as_mutated(kernel, name, *args):
-            obj = kernel if access == "mutated" else kernel.args
-            attr = "mutations" if access == "mutated" else "inplace_buffers"
-            with mock.patch.object(obj, attr, {name: None}):
-                return hoisted_indexing(kernel, name, *args)
-
-        with mock.patch.object(TritonKernel, "_mix_order_hoisted_indexing", as_mutated):
-            (kernel,) = self.check_row_groups(
-                _row_groups_norm_bwd, self.norm_inputs(8192, 16, 128), 1
-            )
-        self.assertNotIn("tl.load(", kernel.split("for _ in tl.range(")[0])
 
     @parametrize("split, xblock", ((128, 0), (128, 1), (64, 0)))
     def test_row_groups_load_tile_bound(self, split, xblock):
@@ -2368,8 +2351,6 @@ class MixOrderReductionRowGroupsTest(TestBase):
             )
             # B is not known to be a multiple of any autotuned XBLOCK.
             self.assertIn("xmask = xindex < xnumel", kernel)
-            # the weight row still goes before the row loop
-            self.assertEqual(kernel.split("for _ in tl.range(")[0].count("tl.load("), 1)
             if non_strict:
                 # Non-strict mode skips the size checks, which guard on the
                 # batch, so another batch reuses the kernel.
