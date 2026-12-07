@@ -2796,6 +2796,7 @@ def _run_scaled_sums(x, scale, x_view=(8, 128), scale_view=None):
         "triton.cooperative_reductions": False,
         "triton.force_cooperative_reductions": False,
         "triton.mix_order_reduction": True,
+        "triton.mix_order_reduction_run_loads": True,
         "force_disable_caches": True,
     }
 )
@@ -2970,7 +2971,6 @@ class ReductionRunLoadTest(TestBase):
         self.assert_gather(code, run=128)
 
     @parametrize("width", (8192, 16384))
-    @mock.patch("torch._inductor.codegen.triton._RUN_LOAD_FULL_WIDTH_MIN_SMEM", 0)
     def test_row_width_limit(self, width):
         f = functools.partial(_run_scaled_sums, x_view=(width // 128, 128))
         args = self.inputs(width, (4097, width // 128), rows=4097)
