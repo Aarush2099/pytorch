@@ -90,10 +90,7 @@ def is_valid_mix_order_reduction_config(
     max_num_stages = mix_order_reduction_max_num_stages(rnumel_hint, inductor_meta)
     return (
         is_valid_mix_order_reduction_xblock(
-            xblock,
-            rsplit_size,
-            # lower for some row-group kernels, see inductor_meta_per_kernel
-            inductor_meta.get("mix_order_max_xblock", TRITON_MAX_MIX_ORDER_XBLOCK),
+            xblock, rsplit_size, TRITON_MAX_MIX_ORDER_XBLOCK
         )
         and xblock >= min_xblock
         and 1 <= num_stages <= max_num_stages
@@ -389,7 +386,6 @@ class InductorMeta(typing.TypedDict, total=False):
     autotune_hints: typing.Any
     RSPLIT_SIZE: int
     mix_order_row_groups: int
-    mix_order_max_xblock: int
     has_loadstore_with_contiguous_rdim: bool
     tma_min_block_sizes: dict[str, int]
     uses_tma: bool

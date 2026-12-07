@@ -2,7 +2,6 @@
 
 import contextlib
 import functools
-import itertools
 import re
 import unittest
 from unittest import mock
@@ -25,10 +24,7 @@ from torch._inductor.codegen.triton import (
     FixedTritonConfig,
     TritonScheduling,
 )
-from torch._inductor.heuristics.registry import get_codegen_heuristic
-from torch._inductor.runtime import triton_heuristics
 from torch._inductor.runtime.hints import DeviceProperties, TRITON_MAX_MIX_ORDER_XBLOCK
-from torch._inductor.runtime.triton_compat import Config
 from torch._inductor.runtime.triton_heuristics import persistent_reduction
 from torch._inductor.scheduler import (
     BaseScheduling,
@@ -2229,9 +2225,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
     @parametrize("split, xblock", ((128, 0), (128, 1), (64, 0)))
     def test_row_groups_load_tile_bound(self, split, xblock):
-        # Rows of 4096: XBLOCK x 4096 is within MixOrderReduction.HOIST_MAX_TILE
-        # only for XBLOCK <= 2, the cap that a kernel loading before its row loop
-        # records. The default XBLOCK is split // 32.
+        # Rows of 4096 fit HOIST_MAX_TILE only for XBLOCK <= 2. The default XBLOCK
+        # is split // 32.
         choices = _FixedMixOrderChoices({"XBLOCK": xblock, "NUM_STAGES": 1})
         with (
             inductor_config.patch("triton.mix_order_reduction_split_size", split),
@@ -2242,47 +2237,6 @@ class MixOrderReductionRowGroupsTest(TestBase):
             )
         hoisted = split == 64 or xblock == 1
         self.assertEqual(src.split("for _ in tl.range(")[0].count("tl.load("), hoisted)
-        self.assertEqual("'mix_order_max_xblock': 2" in src, hoisted)
-        if split == 128:
-            return
-        # coordinate descent and autotune lookup tables keep to the cap
-        (kernel,) = (
-            k
-            for k in vars(PyCodeCache.load(src)).values()
-            if isinstance(k, triton_heuristics.CachingAutotuner)
-        )
-        config = kernel.configs[0]
-        neighbours = kernel.coordesc_tuner.get_neighbour_configs(config, "XBLOCK")
-        self.assertEqual([c.kwargs["XBLOCK"] for c in neighbours], [1])
-        fn_hash = triton_heuristics.generate_lookup_hash_from_source_code(
-            str(kernel.size_hints), kernel.fn.src
-        )
-        for xblock in (2, 4):
-            table = {fn_hash: {**config.kwargs, "XBLOCK": xblock}}
-            with inductor_config.patch(autotune_lookup_table=table):
-                found = triton_heuristics.lookup_autotune_config(
-                    kernel.size_hints, kernel.fn, kernel.inductor_meta
-                )
-            self.assertEqual(found is not None, xblock == 2)
-
-    def test_row_groups_configs_keep_max_xblock(self):
-        # Generated configs keep to mix_order_max_xblock without reading it: a
-        # kernel records it only if its default XBLOCK (the first config's) is
-        # within it, and XBLOCK 8 and 16 are added only for rows of at most 256.
-        heuristic = get_codegen_heuristic("reduction", GPU_TYPE)
-        meta = {"mix_order_row_groups": 4, "max_autotune": True}
-        for rnumel, split in itertools.product(
-            (128, 256, 1024, 4096, 8192), (16, 64, 128)
-        ):
-            configs = heuristic.apply_rsplit_size(
-                [Config({"XBLOCK": 1, "R0_BLOCK": rnumel}, num_warps=8)],
-                size_hints={"x": 1 << 17, "r0_": rnumel},
-                inductor_meta={**meta, "RSPLIT_SIZE": split},
-            )
-            xblocks = [c.kwargs["XBLOCK"] for c in configs]
-            bound = MixOrderReduction.HOIST_MAX_TILE // rnumel
-            if xblocks[0] <= bound:
-                self.assertLessEqual(max(xblocks), bound, (rnumel, split))
 
     @parametrize(
         "shape, split",

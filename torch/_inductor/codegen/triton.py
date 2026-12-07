@@ -86,7 +86,6 @@ from ..scheduler import (
     BaseSchedulerNode,
     FusedExternTritonKernelSchedulerNode,
     FusedSchedulerNode,
-    MixOrderReduction,
     Scheduler,
     SchedulerNode,
 )
@@ -3733,8 +3732,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         # codegen_benchmark_post_call). Maps split-reduction intermediates to
         # the final outputs.
         self.mix_order_benchmark_rename: dict[str, str] | None = None
-        # see _mix_order_hoisted_indexing
-        self._mix_order_hoisted_loads = False
         self._load_counts: collections.Counter[str] = collections.Counter()
         self._pdl_load_index = 0
         self._pdl_has_wait = False
@@ -5135,26 +5132,22 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         buffer = self.get_load_buffer(indexing)
         self.cse.generate(buffer, line, assignment=False, dtype=torch.int32)
 
-    def _mix_order_row_loop_xblock(self) -> int:
-        """XBLOCK of a mix-order kernel: the heuristic's, or the fixed config's."""
-        if self.fixed_config:
-            return self.fixed_config["XBLOCK"]
-        rblock = self._get_persistent_reduction_block(self.numels["r0_"])
-        return mix_order_reduction_xblock(self.rsplit_size, rblock)
-
-    def _mix_order_hoist_max_xblock(self) -> int:
-        """The largest XBLOCK with XBLOCK * R0_BLOCK <= HOIST_MAX_TILE."""
-        rblock = self._get_persistent_reduction_block(self.numels["r0_"])
-        return MixOrderReduction.HOIST_MAX_TILE // rblock
+    # Row-group kernels hoist row-invariant loads only if XBLOCK * R0_BLOCK is at
+    # most this. It stands in for register pressure and was tuned on B200.
+    HOIST_MAX_TILE = 8192
 
     def _mix_order_hoists_row_invariants(self) -> bool:
-        """Whether this kernel computes and loads row-invariant values once, before
-        its row loop: only row-group kernels (it slowed some LayerNorm backward
-        shapes without row groups) within the tile bound, which autotuning keeps
-        to (``mix_order_max_xblock``)."""
+        """Return whether this kernel loads row-invariant values once before its
+        row loop. Only row-group kernels within the tile bound do. Without row
+        groups, hoisting slowed some LayerNorm backward shapes."""
         if self.mix_order_row_groups == 1:
             return False
-        return self._mix_order_row_loop_xblock() <= self._mix_order_hoist_max_xblock()
+        rblock = self._get_persistent_reduction_block(self.numels["r0_"])
+        if self.fixed_config:
+            xblock = self.fixed_config["XBLOCK"]
+        else:
+            xblock = mix_order_reduction_xblock(self.rsplit_size, rblock)
+        return xblock * rblock <= self.HOIST_MAX_TILE
 
     def _is_mix_order_row_invariant(self, entry: IterationRangesEntry) -> bool:
         """Whether a mix-order x variable is the same on every lane and every row.
@@ -5174,10 +5167,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         )
 
     def _mix_order_hoisted_indexing(
-        self,
-        name: str,
-        indexing: IndexingOptions,
-        run_load: ReductionRunLoad | None,
+        self, name: str, indexing: IndexingOptions
     ) -> IndexingOptions | None:
         """Return the indexing that loads name once before the row loop, or None.
 
@@ -5201,18 +5191,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         row_group = False
         for sym in indexing.index.free_symbols:
             entry = self.range_tree_nodes.get(sym)
-            if entry is None:
-                if symbol_is_type(sym, TritonSymbols.block_types):
-                    return None
-            elif not entry.root.is_reduction:
+            if entry is not None and not entry.root.is_reduction:
                 if not self._is_mix_order_row_invariant(entry):
                     return None
                 row_group = True
         xmask = self.range_trees[0].mask_name()
         mask_vars = OrderedSet(m for m in indexing.mask_vars if m != xmask)
-        if row_group or not indexing.has_rindex() or run_load is not None:
-            # already in the loop's shape, or a run load, which stays compact (a
-            # shared one is expanded to [1, R0_BLOCK] before the loop)
+        if row_group or not indexing.has_rindex():
+            # already in the loop's shape
             return dataclasses.replace(indexing, mask_vars=mask_vars)
         # Other values of the reduction index alone get a tile-shaped pointer: a
         # direct [1, R0_BLOCK] load took its own layout, which the loop converted
@@ -5819,13 +5805,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self._record_negative_offset(name, indexing.index)
             if self._has_stride1_on_rdim(indexing.index):
                 self.has_load_with_contiguous_rdim = True
-            hoisted = self._mix_order_hoisted_indexing(name, indexing, run_load)
+            hoisted = self._mix_order_hoisted_indexing(name, indexing)
         # A load before the row loop keeps the in-loop masks on its result, which
         # consumers use for the masks of indirect loads and to infer block shapes.
         result_mask_vars = indexing.mask_vars
         if hoisted is not None:
             indexing = hoisted
-            self._mix_order_hoisted_loads = True
 
         has_rindex = indexing.has_rindex()
         has_tmpmask = indexing.has_tmpmask()
@@ -8500,15 +8485,6 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             out["RSPLIT_SIZE"] = self.rsplit_size
             if self.mix_order_row_groups > 1:
                 out["mix_order_row_groups"] = self.mix_order_row_groups
-                max_xblock = self._mix_order_hoist_max_xblock()
-                if (
-                    self._mix_order_hoisted_loads
-                    and max_xblock < TRITON_MAX_MIX_ORDER_XBLOCK
-                ):
-                    # for coordinate descent and autotune lookup tables; the
-                    # generated configs keep to it anyway (default XBLOCK is the
-                    # one checked; XBLOCK 8 and 16 only for rows of <= 256)
-                    out["mix_order_max_xblock"] = max_xblock
         if (
             config.triton.sm100_outer_reduction_r0_block_8
             and self._get_heuristic() == "reduction"
