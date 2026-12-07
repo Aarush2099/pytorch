@@ -714,8 +714,6 @@ class MixOrderReduction:
         read at the stored element. row_nodes[0] holds the row reduction.
         """
         row_node = row_nodes[0]
-        if not row_node.is_reduction():
-            raise AssertionError("expected row_nodes[0] to hold the row reduction")
         row_ops = OrderedSet().union(*(n.get_operation_names() for n in row_nodes))
         outer_ops = OrderedSet().union(*(n.get_operation_names() for n in outer_nodes))
         if OrderedSet().union(*(n.ancestors for n in row_nodes)) & outer_ops:
@@ -5464,7 +5462,6 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                 bool(self.forwarded_buffers)
                 or bool(node2.ancestors & self.node1.get_operation_names())
             )
-            and MixOrderReduction.get_row_groups(self.node1, node2) == self.row_groups
             and self.scheduler.can_fuse(self.node1, node2)
             and V.choices.can_fuse(
                 self.scheduler,
