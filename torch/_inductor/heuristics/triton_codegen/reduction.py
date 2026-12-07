@@ -751,11 +751,16 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     newc.num_warps *= 2  # type: ignore[union-attr]
                     new_configs.append(newc)
         if inductor_meta.get("mix_order_row_groups") and new_configs:
-            # Narrow rows over row groups also try unpipelined 2-warp steps of 8
-            # or 16 rows, even without max_autotune, as no config won on all
-            # such shapes; larger tiles rarely won and could spill.
+            # Row-group kernels with narrow rows also try unpipelined 2-warp configs of
+            # 8 or 16 rows, even without max_autotune, as no single config won on all
+            # such shapes. Larger tiles rarely won and could spill.
+            max_tile_elements = 2048
             for row_block in (8, 16):
-                if rsplit_size % row_block == 0 and row_block * rnumel_hint <= 2048:
+                if (
+                    row_block <= TRITON_MAX_MIX_ORDER_XBLOCK
+                    and rsplit_size % row_block == 0
+                    and row_block * rnumel_hint <= max_tile_elements
+                ):
                     newc = copy.deepcopy(new_configs[0])
                     newc.kwargs["XBLOCK"] = row_block  # type: ignore[union-attr]
                     newc.kwargs["NUM_STAGES"] = 1  # type: ignore[union-attr]

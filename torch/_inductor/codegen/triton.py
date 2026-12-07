@@ -4367,7 +4367,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 have_dense = False
             dense_mask_vars.add(tree.mask_name())
 
-        # the rows of a mix-order row group are G apart, not contiguous blocks
+        # Rows of a mix-order row group are G apart, so they do not form blocks.
         contiguous_x = self.mix_order_row_groups == 1
         can_use_block_ptr = (
             block_ptr
@@ -7694,13 +7694,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 raise AssertionError(
                     "Mix order reduction requires persistent reduction"
                 )
-            # a program visits the rows of one row group, G apart
+            # Each program visits the rows of one row group, which are G apart.
             row_groups = self.mix_order_row_groups
-            step, split_rows = (
-                (f"XBLOCK * {row_groups}", f"RSPLIT_SIZE * {row_groups}")
-                if row_groups > 1
-                else ("XBLOCK", "RSPLIT_SIZE")
-            )
+            step, split_rows = "XBLOCK", "RSPLIT_SIZE"
+            if row_groups > 1:
+                step += f" * {row_groups}"
+                split_rows += f" * {row_groups}"
             accumulators = []
             for idx, partial_accum in enumerate(self.saved_partial_accumulate):
                 reduction_type = partial_accum.reduction_type
@@ -9009,8 +9008,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         if tree.is_reduction and self.cooperative_reduction:
             max_block = max_block * self.max_rsplit()
         if tree.prefix == "x" and self.mix_order_row_groups > 1:
-            # each step of XBLOCK rows, G apart, is in bounds only if XBLOCK
-            # (at most TRITON_MAX_MIX_ORDER_XBLOCK unless fixed) divides B
+            # A step of XBLOCK rows, G apart, stays in bounds only if XBLOCK divides B.
+            # Unless fixed, XBLOCK is a power of 2 at most TRITON_MAX_MIX_ORDER_XBLOCK.
             xblock = max_block if self.fixed_config else TRITON_MAX_MIX_ORDER_XBLOCK
             max_block = xblock * self.mix_order_row_groups
 
@@ -9163,25 +9162,26 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             code.writeline(f"{entry.name} = {self.iteration_ranges_ranges_code(entry)}")
             code.writeline(f"{x}offset = 0")
         else:
-            g = self.mix_order_row_groups if x == "x" else 1
+            row_groups = self.mix_order_row_groups if x == "x" else 1
             if entry.tensor_dim is not None:
-                # the rows of a mix-order row group are G apart
-                step = f"{g} * " if g > 1 else ""
-                line = f"{x}offset + {step}{self.iteration_ranges_ranges_code(entry)}"
+                # The rows of a mix-order row group are G apart.
+                row_stride = f"{row_groups} * " if row_groups > 1 else ""
+                ranges = self.iteration_ranges_ranges_code(entry)
+                line = f"{x}offset + {row_stride}{ranges}"
             else:
                 line = self.iteration_ranges_scalar_code(entry, f"{x}offset")
 
             pid = self.iteration_ranges_get_pid(entry)
-            if g > 1:
-                # program pid visits row group pid % G of split pid // G
-                offset = f"(({pid}) // {g}) * RSPLIT_SIZE * {g} + ({pid}) % {g}"
-            else:
-                block_size = (
-                    f"{x.upper()}BLOCK"
-                    if not self.mix_order_reduction
-                    else "RSPLIT_SIZE"
+            block_size = (
+                f"{x.upper()}BLOCK" if not self.mix_order_reduction else "RSPLIT_SIZE"
+            )
+            offset = f"{pid} * {block_size}"
+            if row_groups > 1:
+                # Program pid visits row group pid % G in split pid // G.
+                offset = (
+                    f"(({pid}) // {row_groups}) * RSPLIT_SIZE * {row_groups}"
+                    f" + ({pid}) % {row_groups}"
                 )
-                offset = f"{pid} * {block_size}"
             code.writelines(
                 [
                     f"{x}offset = {offset}",
