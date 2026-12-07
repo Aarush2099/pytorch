@@ -5196,7 +5196,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         xmask = self.range_trees[0].mask_name()
         mask_vars = OrderedSet(m for m in indexing.mask_vars if m != xmask)
         if row_group or not indexing.has_rindex():
-            # The load already has the loop's shape.
+            # Row-group loads already have the loop's shape, and loads without
+            # an r index are broadcast later.
             return dataclasses.replace(indexing, mask_vars=mask_vars)
         # Load an r0-only value with a tile-shaped pointer. A [1, R0_BLOCK] load
         # gets its own layout, and converting bf16 tiles to it was slower.
