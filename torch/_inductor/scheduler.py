@@ -668,7 +668,8 @@ class MixOrderReduction:
         Return whether fusing row_groups groups of ncol-element rows paid off on B200.
         Fewer than ROW_GROUPS_MIN_OUTPUTS outputs did not pay for the workspace finish,
         nor did rows narrower than ROW_GROUPS_MIN_COLS (for reads of 2 bytes or less) or
-        ROW_GROUPS_MIN_COLS_32BIT.
+        ROW_GROUPS_MIN_COLS_32BIT. Some BF16 shapes near these thresholds still took up
+        to 8% more GPU time, and more without CUDA graphs because of the host finish.
         """
         # Use the narrowest common full read.
         itemsize = min(V.graph.get_dtype(buf).itemsize for buf in common_reads)
@@ -4702,7 +4703,7 @@ class SchedulerNode(BaseSchedulerNode):
     def cancelled_split_body(self) -> LoopBody | None:
         """
         Return the loop body that cancel_reduction_split gives, without changing self,
-        or None. The split and its layout do not change, so the result is cached.
+        or None. Cached: callers read only its sizes and loads, which do not change.
         """
         layout = self._cancelled_split_layout()
         if layout is None or not isinstance(self.node, ir.ComputedBuffer):
@@ -5369,7 +5370,8 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         opposite: BaseSchedulerNode,
     ) -> bool:
         """Return whether other can join side, by sub_node_can_fuse. A rejected join to
-        a row-group pair rolls back the loop changes it made."""
+        a row-group pair rolls back the loop changes it made. Ordinary pairs keep
+        main's behavior and do not roll back."""
         if self.row_groups == 1:
             return self.sub_node_can_fuse(side, other, (opposite,))
         trackers = self.scheduler._loop_mutation_trackers
@@ -5437,8 +5439,8 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                     fused_node, self.node2, row_groups=self.row_groups
                 )
             else:
-                # Since can_fuse_with accepted other, the outer side accepts what the
-                # row side rejects. Checking again would only cost compile time.
+                # The row side rejected other, so can_fuse_with accepted it for the
+                # outer side. Checking again would only cost compile time.
                 fused_node = backend.fuse(self.node2, other)
                 return FusedMixOrderReductions(
                     self.node1, fused_node, row_groups=self.row_groups
@@ -8529,9 +8531,17 @@ class Scheduler:
         nested = NestedReduction._is_dependent_reduction_pair(
             node1, node2
         ) and NestedReduction.can_fuse(node1, node2)
+        # Generic benchmark codegen cannot represent mix-order reductions either.
+        # TODO: benchmark mix-order fusions with their own codegen instead.
+        mix_order = (
+            isinstance(node1, FusedMixOrderReductions)
+            or isinstance(node2, FusedMixOrderReductions)
+            or MixOrderReduction.can_fuse(node1, node2)
+        )
         if (
             staged
             or nested
+            or mix_order
             or (
                 device is not None
                 and self.get_backend(device).has_sub_parent_epilogue(fused_nodes)
@@ -14467,12 +14477,13 @@ class BaseScheduling:  # noqa: docstring_linter
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
         """
-        Whether this backend's kernels take a pair of reductions with mixed loop
-        orders, given in the caller's order; either may be a fused node or already
-        part of a FusedMixOrderReductions. MixOrderReduction.can_fuse asks it last,
-        after its own checks pass, possibly several times for one pair, so it must
-        answer the same way each time and not mutate state. Nodes fused into the
-        pair later are vetted by FusedMixOrderReductions.can_fuse_with.
+        Whether this backend's kernels take a mix-order pair of reductions (mixed
+        loop orders or row groups), given in the caller's order; either may be a
+        fused node or already part of a FusedMixOrderReductions.
+        MixOrderReduction.plan asks it last, after its own checks pass, possibly
+        several times for one pair, so it must answer the same way each time and
+        not mutate state. Nodes fused into the pair later are vetted by
+        FusedMixOrderReductions.can_fuse_with.
         """
         return True
 

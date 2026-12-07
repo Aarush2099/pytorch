@@ -3886,8 +3886,9 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _mix_order_split_size(numel_hint: int, num_sm: int, row_groups: int) -> int:
-        """Return the rows per split of numel_hint rows, for about 8 programs per SM and
-        at most 128 splits per row group, clamped to [16, 128]."""
+        """Return the rows per split of numel_hint rows, for about 8 programs per SM,
+        clamped to [16, 128]. With row groups, it grows so a group has at most 128
+        splits, within the same cap."""
         programs_per_sm, min_split, max_split, max_group_splits = 8, 16, 128, 128
         split_size = max(
             last_power_of_2(numel_hint // (num_sm * programs_per_sm)), min_split
@@ -4002,10 +4003,11 @@ class SIMDScheduling(BaseScheduling):
             for subnode in node2_reductions:
                 if not self.scheduler:
                     raise AssertionError("expected self.scheduler to be set")
+                bufname = subnode.get_outputs()[0].node.get_name()
                 self.scheduler.removed_ops.add(
-                    subnode.split_second_stage_buffer().get_operation_name()
+                    V.graph.get_buffer(rename[bufname]).get_operation_name()
                 )
-                V.graph.removed_buffers.add(subnode.get_outputs()[0].node.get_name())
+                V.graph.removed_buffers.add(bufname)
 
         kernel_name = self.define_kernel(src_code, node_schedule, kernel)
         kernel.kernel_name = kernel_name

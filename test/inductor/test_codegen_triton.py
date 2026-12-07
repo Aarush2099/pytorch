@@ -1192,7 +1192,7 @@ def helper(x):
 
         def run_load(index, expand_str=None, shape=None):
             options = IndexingOptions("", OrderedSet(), expand_str, True, index, shape)
-            return kernel._reduction_run_load(options, dtype=torch.float32)
+            return V.kernel._reduction_run_load(options, dtype=torch.float32)
 
         # The first case is eligible. Each later case changes one condition.
         for change in (
@@ -1237,6 +1237,7 @@ def helper(x):
                 ):
                     x, r = (tree.full_range().symbol() for tree in kernel.range_trees)
                     run = FloorDiv(r, 16)
+                    setup = kernel.body.getvalue()
                     loads = [
                         run_load(8 * x + run),
                         # 48 does not divide 128, so runs are gcd(128, 48) = 16 long.
@@ -1252,11 +1253,14 @@ def helper(x):
                     ]
                 if change:
                     self.assertEqual(loads, [None] * 6)
+                    # Rejected loads emit nothing.
+                    self.assertEqual(kernel.body.getvalue(), setup)
                     continue
                 # Both run loads read one lane per run of 16 at tmp0 = tl.arange(0, 8).
-                body = kernel.body.getvalue()
-                self.assertIn("tmp0 = tl.arange(0, 8)[None, :]", body)
-                self.assertNotIn("tl.arange(0, 4)", body)
+                # The rejected loads emit nothing.
+                self.assertEqual(
+                    kernel.body.getvalue(), setup + "tmp0 = tl.arange(0, 8)[None, :]\n"
+                )
                 expected = [
                     ReductionRunLoad(index, ("XBLOCK", "8"), 16, ("XBLOCK", "R0_BLOCK"))
                     for index in ("tmp0 + 8*x0", "8*x0 + (tmp0 // 3)")

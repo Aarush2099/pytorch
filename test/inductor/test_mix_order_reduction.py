@@ -200,6 +200,22 @@ class MixOrderReductionTest(TestBase):
             metrics.codegen_mix_order_reduction,
         )
 
+    @inductor_config.patch(benchmark_fusion=True)
+    def test_benchmark_fusion(self):
+        # Generic benchmark codegen cannot represent a mix-order kernel, so the
+        # fusion is taken unbenchmarked.
+        def f(x, w, dy):
+            t = dy * x
+            return dy * w - x * (t * w).sum(-1, keepdim=True), t.sum(0)
+
+        x = torch.randn(32768, 768, device=GPU_TYPE)
+        args = (x, torch.randn(768, device=GPU_TYPE), torch.randn_like(x))
+        self.check_numeric(f, args)
+        self.assertEqual(
+            inductor_config.triton.mix_order_reduction,
+            metrics.codegen_mix_order_reduction,
+        )
+
     @parametrize("shape", ((4096, 8192), (4096, 16384), (8192, 16384)))
     def test_wide_reduction_fuses_in_strict_mode(self, shape):
         if not inductor_config.triton.mix_order_reduction:
@@ -1818,6 +1834,11 @@ class MixOrderReductionTest(TestBase):
     def test_padded_outer_reduction_feeds_mm(self):
         if not inductor_config.triton.mix_order_reduction:
             self.skipTest("Mix order reduction not enabled")
+        # Reduction.num_splits splits no outer reduction with num_sm * 64 or
+        # more outputs.
+        num_sm = DeviceProperties.create(torch.device(GPU_TYPE)).multi_processor_count
+        if 2200 >= num_sm * 64:
+            self.skipTest("Too few SMs to split the outer reduction")
 
         w = _small_ints((1100, 8))
 
@@ -1825,8 +1846,6 @@ class MixOrderReductionTest(TestBase):
             t = x * dy
             return t.sum((1, 2)), (t.sum(0) + 1) @ w
 
-        # Reduction.num_splits splits no outer reduction with num_sm * 64 or
-        # more outputs; 2200 stays below that on the CI GPUs (L4 has 58 SMs).
         args = [_small_ints((4096, 2, 1100)) for _ in range(2)]
         act, code = self.compile_with_outer_split(f, args, 2200, True)
         self.assertEqual(act, f(*args))
@@ -2846,6 +2865,13 @@ class ReductionRunLoadTest(TestBase):
             args = self.inputs(1024, (32769, 8))
             code = self.compile(_run_scaled_sums, args, exact=True)
         self.assert_run_load(code, runs=8, run=128, index_dtype=".to(tl.int64)")
+
+    def test_dynamic_rows(self):
+        x, scale = self.inputs(1024, (8193, 8), rows=8193)
+        torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(scale, 0)
+        code = self.compile(_run_scaled_sums, (x, scale), exact=True)
+        self.assert_run_load(code, runs=8, run=128)
 
     @parametrize("scale_shape", ("row", "group", "shared"))
     @inductor_config.patch("triton.mix_order_reduction_row_groups", True)
