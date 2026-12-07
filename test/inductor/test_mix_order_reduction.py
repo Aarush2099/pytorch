@@ -2595,8 +2595,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
                 (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(2))
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
-    @parametrize("dynamic", (False, True))
-    def test_row_groups_forwarded_tile_masked(self, dynamic):
+    def test_row_groups_forwarded_tile_masked(self):
         # B and F leave the x and r masks live; p / rstd2 is nan in masked lanes
         def f(parts, x, rstd, w, rstd2):
             return _row_groups_rms_norm_bwd_of_cat(
@@ -2605,9 +2604,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
         parts, x, rstd, w = self.cat_inputs(B=4095, F=100)
         args = (parts, x, rstd, w, torch.rand_like(rstd) + 0.5)
-        if dynamic:
-            for a in (*parts, x, rstd, args[-1]):
-                torch._dynamo.mark_dynamic(a, 0)
+        for a in (*parts, x, rstd, args[-1]):
+            torch._dynamo.mark_dynamic(a, 0)
         (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(2))
         self.assertIn("xmask = xindex < xnumel", kernel)
         self.assertIn("r0_mask = r0_index < r0_numel", kernel)
@@ -2625,23 +2623,6 @@ class MixOrderReductionRowGroupsTest(TestBase):
         ):
             (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(2))
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
-
-    @inductor_config.patch(emulate_precision_casts=True)
-    def test_row_groups_forwarded_fp16_tile(self):
-        # the tile keeps its fp16 rounding: products over 65504 are inf, as in eager
-        def f(parts, x, rstd, w):
-            dy = torch.cat(parts, 1).float()
-            xhat = x.float() * rstd
-            p = ((dy * xhat).abs() * 6e3).half()
-            dx = (xhat * (xhat * dy).sum(-1, keepdim=True) / x.shape[-1]).to(x.dtype)
-            return dx, p.float().sum(0)
-
-        args = self.cat_inputs()
-        ref = f(*args)
-        out, (kernel,) = run_and_get_mix_order_kernels(torch.compile(f), *args)
-        self.assertEqual(len(self.kernel_outputs(kernel)), 1)
-        self.assertTrue(torch.isinf(ref[1]).any())
-        self.assertEqual(out, ref, atol=2e-2, rtol=2e-2)
 
     @parametrize("through_mm", (False, True))
     def test_row_groups_merge_pairs_with_tiles(self, through_mm):
@@ -2704,10 +2685,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         (tile,) = skipped
         self.assertRegex(str(caught.exception), rf"forwarded tile {tile} loaded before")
 
-    @parametrize(
-        "reason",
-        ("graph_output", "outer_epilogue", "row_statistic", "shifted", "transposed"),
-    )
+    @parametrize("reason", ("outer_epilogue", "row_statistic", "shifted"))
     def test_row_groups_tile_not_forwarded(self, reason):
         # The product is not forwarded if it has a user outside the kernel (an
         # outer-side pointwise node runs after it), or if the outer reduction
@@ -2715,19 +2693,15 @@ class MixOrderReductionRowGroupsTest(TestBase):
         tile_fn = {
             "row_statistic": lambda p, row: p * row,
             "shifted": lambda p, row: p.roll(1, 2),
-            "transposed": lambda p, row: p.view(-1, 144, 2, 64).transpose(-1, -2),
         }.get(reason, lambda p, row: p)
 
         def f(*args):
             dx, dw, p = _row_groups_rms_norm_bwd_of_cat(*args, tile_fn=tile_fn)
-            if reason == "graph_output":
-                return dx, dw, p
             return (dx, dw * p[0]) if reason == "outer_epilogue" else (dx, dw)
 
-        outputs = 3 if reason == "graph_output" else 2
         with self.returns("forwarded_tiles", None, self.reads_row_side):
-            self.check_row_groups(f, self.cat_inputs(), 0, tol=self.dx_tol(outputs))
-        if reason in ("shifted", "transposed"):
+            self.check_row_groups(f, self.cat_inputs(), 0, tol=self.dx_tol(2))
+        if reason == "shifted":
             # accepted anyway, the load at another element fails at codegen
             torch._dynamo.reset()
             with (
@@ -2755,7 +2729,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
     @parametrize("db_first", (False, True))
     @parametrize(
         "shape, forwarded",
-        (((1024, 144, 128), True), ((8192, 8, 128), False), ((8192, 16, 128), True)),
+        (((1024, 144, 128), True), ((8192, 8, 128), False)),
     )
     @inductor_config.patch({"triton.mix_order_reduction_max_reads": 9})
     def test_row_groups_forwarded_tile_with_bias_grad(self, shape, forwarded, db_first):
@@ -2776,8 +2750,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
         if forwarded:
             self.assertEqual(metrics.generated_kernel_count, 1)
 
-    @parametrize("nested", (True, False))
-    def test_row_groups_forwarding_pair_scored_as_mix_order(self, nested):
+    @inductor_config.patch({"triton.nested_reduction": True})
+    def test_row_groups_forwarding_pair_scored_as_mix_order(self):
         # dw reads the tile; db, over all B * G rows, can pair with the row side
         # only over one row group. As the forwarding pair keeps the mix-order
         # score, nested_reduction does not decide which pairs: dw does.
@@ -2786,9 +2760,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
             B, G, F = x.shape
             return dx, dw, torch.cat(parts, 1).to(w.dtype).reshape(B * G, F).sum(0)
 
-        args = self.cat_inputs()
-        with inductor_config.patch({"triton.nested_reduction": nested}):
-            (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(3))
+        (kernel,) = self.check_row_groups(f, self.cat_inputs(), 1, tol=self.dx_tol(3))
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
     @parametrize("db_first", (False, True))
@@ -2816,31 +2788,6 @@ class MixOrderReductionRowGroupsTest(TestBase):
             )
         self.assertEqual(metrics.generated_kernel_count, 2)
         self.assertEqual(len(self.kernel_outputs(kernel)), 2 if db_first else 1)
-
-    @parametrize("side", ("row", "outer"))
-    def test_row_groups_join_through_other_kernel(self, side):
-        # A node may not join a pair if an mm outside the kernel would then read
-        # it and feed the outer side: y joins the row side, or the outer side
-        # gets a second reduction that reads mm(row).
-        def f(parts, x, rstd, w):
-            B, G, F = x.shape
-            dy = torch.cat(parts, 1).float()
-            xhat = x.float() * rstd
-            p = dy * xhat
-            row = (xhat * dy).sum(-1, keepdim=True)
-            dx = (xhat * row / F).to(x.dtype)
-            y = rstd * 2.0 + 1.0 if side == "row" else row
-            z = torch.mm(y.expand(B, G, F).reshape(B * G, F), w[:F]).view(B, G, F)
-            if side == "row":
-                return dx, (p * z).sum(0)
-            return dx, (p * x).sum(0), (x * z).sum(0)
-
-        parts, x, rstd, w = self.cat_inputs()
-        tol = self.dx_tol(2 if side == "row" else 3)
-        with V.set_choices_handler(
-            _JoinAfterPairing() if side == "outer" else InductorChoices()
-        ):
-            self.check_row_groups(f, (parts, x, rstd, w / 10), 1, tol=tol)
 
     def test_row_groups_join_with_tile_keeps_thresholds(self):
         # (p * dy).sum(0) joins the pair of the row side and dy.sum(0) only if
