@@ -1063,9 +1063,9 @@ class InductorChoices:
             and node2.is_reduction()
             and node1.get_operation_names() & node2.ancestors
         ):
-            # Dependent reductions of different sizes get the lower nested score,
-            # but not mix-order pairs that forward tiles, so that nested_reduction
-            # does not decide between them and other partners of the row side.
+            # Dependent reductions of different sizes get the lower nested score.
+            # A mix-order pair that forwards tiles keeps its score, so that
+            # nested_reduction does not choose among the row side's partners.
             _, (_, rnumel1) = node1.group
             _, (_, rnumel2) = node2.group
             if not V.graph.sizevars.statically_known_equals(rnumel1, rnumel2):

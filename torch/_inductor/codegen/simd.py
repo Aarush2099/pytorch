@@ -784,8 +784,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
 
     def same_element(self, a: sympy.Expr, b: sympy.Expr) -> bool:
         """
-        Whether a and b address the same element in every iteration, once
-        range-tree entries are written over their roots (splits of one loop).
+        Return whether a and b address the same element in every iteration. Range-tree
+        entries split one loop, so they are first written over their roots.
         """
         if a == b:
             return True
@@ -3753,7 +3753,7 @@ class SIMDScheduling(BaseScheduling):
         node1, node2 = node.node1, node.node2
         forwarded = node.forwarded_buffers
 
-        # Make sure there are no producer/consumer relationship, except forwarded tiles
+        # The sides are independent apart from node2's loads of forwarded tiles.
         if forwarded:
             reads = OrderedSet(dep.name for dep in node2.unmet_dependencies)
             if node1.ancestors & node2.get_operation_names() or not (

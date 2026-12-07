@@ -331,9 +331,9 @@ def _is_loop_carried_compile_error(e: Exception) -> bool:
 # rows stays in bounds only if XBLOCK divides B, so the x mask is dropped only if every
 # XBLOCK that autotuning may pick does. Rows G apart cannot use block pointers or TMA.
 #
-# The outer side may also read tiles that the row side stores (e.g. dy * x_hat)
-# at the stored elements, if nothing outside the kernel uses them
-# (forwarded_tiles). The store cache serves those loads; the stores are dropped.
+# The outer side may also read tiles that the row side stores, such as dy * x_hat,
+# at the stored elements if nothing outside the kernel uses them (forwarded_tiles).
+# The store cache serves those loads, and the stores are dropped.
 
 
 @dataclasses.dataclass(frozen=True)
@@ -631,9 +631,9 @@ class MixOrderReduction:
         cls, snode: BaseSchedulerNode, stores: dict[str, MemoryDep]
     ) -> bool:
         """
-        Whether reduction snode, with any split cancelled, loads each buffer in
-        stores (normalized store deps) only at the element stored in the same
-        iteration, the only one the store cache can serve.
+        Return whether reduction snode, with any split cancelled, loads each buffer
+        in stores (normalized store deps) only at the element stored in the same
+        iteration. The store cache can serve no other element.
         """
         loads = cls.reduction_loads(snode)
         return loads is not None and all(
@@ -691,7 +691,7 @@ class MixOrderReduction:
         nor did rows narrower than ROW_GROUPS_MIN_COLS (for reads of 2 bytes or less) or
         ROW_GROUPS_MIN_COLS_32BIT.
         """
-        # Use the narrowest common full read, or 16-bit if only tiles are read.
+        # Use the narrowest common full read, or 2 bytes if there is none.
         itemsize = min(
             (V.graph.get_dtype(buf).itemsize for buf in common_reads), default=2
         )
@@ -707,11 +707,11 @@ class MixOrderReduction:
         outer_nodes: tuple[BaseSchedulerNode, ...],
     ) -> tuple[MemoryDepMatch, ...] | None:
         """
-        Match outer_nodes' loads of buffers that row_nodes store with those stores;
-        () if the sides are independent. None if the row side depends on the outer
-        side, a node outside the kernel lies between them (has_intermediate_node),
-        or a buffer is not a tile: nrow * ncol elements used only in the kernel and
-        read at the stored element. row_nodes[0] holds the row reduction.
+        Match each load by outer_nodes of a buffer that row_nodes store to its store.
+        Return () if the sides are independent. Return None if the row side depends on
+        the outer side, a node outside the kernel lies between them, or a buffer is not
+        a tile. A tile has nrow * ncol elements, is used only in the kernel and is read
+        at the stored element. row_nodes[0] holds the row reduction.
         """
         row_node = row_nodes[0]
         row_ops = OrderedSet().union(*(n.get_operation_names() for n in row_nodes))
@@ -733,7 +733,7 @@ class MixOrderReduction:
                     if op_name not in outer_ops:
                         outside.add(dep.name)
                     continue
-                # e.g. a StarDep: torch.bucketize reads its boundaries at any element
+                # A StarDep, as from torch.bucketize, may read any element.
                 if not isinstance(dep, MemoryDep):
                     return None
                 reads.append(dep)
@@ -5402,7 +5402,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
         )
         self.numel = MixOrderReduction.get_numel(self.node1)
         self.row_groups = row_groups
-        # Tiles that node2 reads from node1; codegen keeps them in registers.
+        # Codegen keeps the tiles that node2 reads from node1 in registers.
         tiles = (
             MixOrderReduction.forwarded_tiles((node1,), (node2,))
             if row_groups > 1
@@ -5449,10 +5449,10 @@ class FusedMixOrderReductions(FusedSchedulerNode):
             allow_mix_order_reduction=False,
         )
         # An outer reduction that could pair with the row side joins as another
-        # partner if it reads row-side tiles or the pair forwards some, though it
-        # may share no data with the outer side (dw reads only a tile, db only
-        # inputs). The choices hook still decides, given the data shared with the
-        # row side, as the default hook refuses a zero score.
+        # partner if it reads row-side tiles or the pair forwards some. It may share
+        # no data with the outer side, as dw reads only a tile and db only inputs.
+        # The choices hook still decides. It gets the row side's mix-order score with
+        # the joiner (its numel), since the default hook refuses a zero score.
         pairs_with_row_side = (
             not fuses
             and node1 is self.node2
@@ -12293,7 +12293,7 @@ class Scheduler:
             # node2 depends on node1 outputs
             backend = self.get_backend(device)
             extra_matches = staged_matches
-            # node2 may reduce tiles that node1 stores, in a pair over row groups
+            # In a pair over row groups, node2 may reduce tiles that node1 stores.
             if (
                 staged_matches is None
                 and allow_mix_order_reduction
@@ -12424,9 +12424,9 @@ class Scheduler:
         self, op_names: OrderedSet[str], dep_names: Iterable[str]
     ) -> bool:
         """
-        Whether a node outside op_names that writes one of dep_names depends on
-        op_names (through its fused node), so that op_names fused with a reader
-        of dep_names would have to run both before and after it.
+        Return whether a node outside op_names that writes one of dep_names depends
+        on op_names through its fused node. Then op_names fused with a reader of
+        dep_names would have to run both before and after that node.
         """
         for name in dep_names:
             op_name = self.name_to_buf[name].defining_op_name()

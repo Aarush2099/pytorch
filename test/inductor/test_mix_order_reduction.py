@@ -2018,7 +2018,7 @@ def _double_(x: torch.Tensor) -> None:
 
 
 def _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w, tile_fn=lambda p, row: p):
-    # dy is a concat, so the row kernel stores the fp32 product p that dw reads
+    # dy is a concat, so the row kernel stores the fp32 product p that dw reads.
     dy = torch.cat(parts, 1).float()
     xhat = x.float() * rstd
     p = dy * xhat
@@ -2029,7 +2029,7 @@ def _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w, tile_fn=lambda p, row: p)
 
 
 def _row_groups_rms_norm_bwd_with_bias(parts, x, rstd, w):
-    # db reads only inputs; dw reads only the tile
+    # db reads only inputs, and dw reads only the tile.
     dx, dw, _ = _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w)
     return dx, dw, torch.cat(parts, 1).to(w.dtype).sum(0)
 
@@ -2160,7 +2160,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
     @staticmethod
     def dx_tol(outputs):
-        # a bf16 dx, then fp32 outputs
+        # dx is bf16, and the rest are fp32.
         return (2e-2,) + (1e-3,) * (outputs - 1)
 
     @staticmethod
@@ -2170,7 +2170,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
     @staticmethod
     def reads_row_side(row_nodes, outer_nodes, *args):
-        # selects calls on pairs whose outer side depends on the row side
+        # This selects pairs whose outer side depends on the row side.
         row_ops = OrderedSet().union(*(n.get_operation_names() for n in row_nodes))
         return any(n.ancestors & row_ops for n in outer_nodes)
 
@@ -2565,7 +2565,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         (
             subtest(((8192, 16, 128), None), name="large_tile"),
             subtest(((8192, 8, 128), "can_forward_tiles"), name="small_tile"),
-            # rows of 32 share no input, so the 16-bit floor applies
+            # Rows of 32 share no input, so the 16-bit floor applies.
             subtest(((8192, 32, 32), "row_groups_profitable"), name="narrow_rows"),
         ),
     )
@@ -2580,7 +2580,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         if rejected_by is None:
             (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(2))
         else:
-            # selects the pair that reads only the tile from the row side
+            # This picks the pair that reads only the tile from the row side.
             where = {
                 "can_forward_tiles": self.reads_row_side,
                 "row_groups_profitable": lambda g, ncol, common_reads: not common_reads,
@@ -2596,7 +2596,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
     def test_row_groups_forwarded_tile_masked(self):
-        # B and F leave the x and r masks live; p / rstd2 is nan in masked lanes
+        # B and F leave the x and r masks live. p / rstd2 is nan in masked lanes.
         def f(parts, x, rstd, w, rstd2):
             return _row_groups_rms_norm_bwd_of_cat(
                 parts, x, rstd, w, tile_fn=lambda p, row: p / rstd2
@@ -2612,7 +2612,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
     def test_row_groups_forwarded_tile_split_outer_reduction(self):
-        # forwarded_tiles compares the loads of the cancelled split
+        # forwarded_tiles compares the loads of the cancelled split.
         def f(*args):
             return _row_groups_rms_norm_bwd_of_cat(*args)[:2]
 
@@ -2702,7 +2702,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
         with self.returns("forwarded_tiles", None, self.reads_row_side):
             self.check_row_groups(f, self.cat_inputs(), 0, tol=self.dx_tol(2))
         if reason == "shifted":
-            # accepted anyway, the load at another element fails at codegen
+            # If accepted anyway, the load at another element fails at codegen.
             torch._dynamo.reset()
             with (
                 mock.patch.object(
@@ -2752,9 +2752,9 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
     @inductor_config.patch({"triton.nested_reduction": True})
     def test_row_groups_forwarding_pair_scored_as_mix_order(self):
-        # dw reads the tile; db, over all B * G rows, can pair with the row side
-        # only over one row group. As the forwarding pair keeps the mix-order
-        # score, nested_reduction does not decide which pairs: dw does.
+        # dw reads the tile. db, over all B * G rows, can pair with the row side
+        # only over one row group. The forwarding pair keeps its mix-order score,
+        # so dw pairs even with nested_reduction on.
         def f(parts, x, rstd, w):
             dx, dw, _ = _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w)
             B, G, F = x.shape
@@ -2766,8 +2766,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
     @parametrize("db_first", (False, True))
     def test_row_groups_bias_grad_join_asks_choices(self, db_first):
         # The second of dw and db joins only if the choices hook lets them share
-        # a kernel. Refused, db keeps its own kernel if dw pairs first; dw does
-        # if db pairs first, and the pair stores the tile.
+        # a kernel. If not, db keeps its own kernel when dw pairs first. When db
+        # pairs first, dw keeps its own kernel and the pair stores the tile.
         base = _DependentPairsLast if db_first else InductorChoices
 
         class NoOuterReductionFusion(base):

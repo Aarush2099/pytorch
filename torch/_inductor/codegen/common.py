@@ -2517,7 +2517,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         self.cse: CSE[CSEVariableType, Any] = CSE(self.newvar_prefix, self.suffix)
         self.must_keep_buffers: OrderedSet[str] = OrderedSet()
         self.store_buffer_names: OrderedSet[str] = OrderedSet()
-        # mix-order tiles that the store cache serves, and their store indices
+        # The store cache serves loads of these tiles, which must use the store index.
         self.forwarded_buffers: OrderedSet[str] = OrderedSet()
         self.forwarded_store_index: dict[str, sympy.Expr] = {}
         self.store_buffer_counts: dict[str, int] = {}
@@ -2737,7 +2737,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         super().__exit__(exc_type, exc_val, exc_tb)
 
     def check_forwarded_load(self, name: str, index: sympy.Expr) -> None:
-        """A forwarded tile must be loaded where stored: the cache ignores the index."""
+        """Check that the store cache can serve this load of a forwarded tile."""
         if name not in self.cse.store_cache:
             raise AssertionError(
                 f"forwarded tile {name} loaded before its store in this kernel"
@@ -2749,6 +2749,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
             )
 
     def same_element(self, a: sympy.Expr, b: sympy.Expr) -> bool:
+        """Return whether indexes a and b address the same element."""
         return a == b
 
     def remove_kernel_local_buffers(self) -> None:
