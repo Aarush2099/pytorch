@@ -3822,7 +3822,12 @@ class SIMDScheduling(BaseScheduling):
         return reductions, epilogues
 
     def _create_kernel_for_mix_order_reduction(
-        self, kernel_features, split_size, *, row_groups: int, forwarded
+        self,
+        kernel_features,
+        split_size,
+        *,
+        row_groups: int,
+        forwarded: OrderedSet[str],
     ) -> TritonKernel:
         numel, rnumel = kernel_features.numel, kernel_features.reduction_numel
         kernel = cast(
@@ -3932,7 +3937,9 @@ class SIMDScheduling(BaseScheduling):
             split_size = max(split_size, group_split)
         return min(split_size, max_split)
 
-    def _codegen_mix_order_reduction(self, node1, node2, *, row_groups: int, forwarded):
+    def _codegen_mix_order_reduction(
+        self, node1, node2, *, row_groups: int, forwarded: OrderedSet[str]
+    ):
         numel, rnumel = scheduler.MixOrderReduction.get_numel_rnumel(node1)
 
         def _pick_split_size():
