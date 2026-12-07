@@ -356,9 +356,8 @@ class MixOrderReduction:
     ROW_GROUPS_MIN_COLS_32BIT = 32
     ROW_GROUPS_MIN_OUTPUTS = 1024
 
-    # see MixOrderReduction.can_forward_tiles
-    FORWARDING_MIN_ROW_GROUPS = 16
-    FORWARDING_MIN_OUTPUTS = 2048
+    # See MixOrderReduction.can_forward_tiles.
+    FORWARDING_MIN_TILE_BYTES = 40 * 2**20
 
     @staticmethod
     def _split_origins(
@@ -783,21 +782,21 @@ class MixOrderReduction:
         cls,
         row_nodes: tuple[BaseSchedulerNode, ...],
         outer_nodes: tuple[BaseSchedulerNode, ...],
-        row_groups: int,
     ) -> bool:
         """
-        Whether outer_nodes read what row_nodes store only as forwarded tiles
-        and, if they read any, forwarding pays off: it needs FORWARDING_MIN_ROW_GROUPS
-        row groups or FORWARDING_MIN_OUTPUTS outputs; 8 groups of 128 were slower.
+        Return whether outer_nodes read what row_nodes store only as forwarded tiles,
+        and whether forwarding pays off. On B200, tiles of fewer than
+        FORWARDING_MIN_TILE_BYTES in total were faster stored and reloaded. The size
+        comes from hints, so the check adds no guards.
         """
         tiles = cls.forwarded_tiles(row_nodes, outer_nodes)
         if tiles is None:
             return False
-        ncol = int(cls.get_numel_rnumel(row_nodes[0])[1])
+        names = OrderedSet(match.write.name for match in tiles)
+        itemsize = sum(V.graph.get_dtype(name).itemsize for name in names)
         return (
             not tiles
-            or row_groups >= cls.FORWARDING_MIN_ROW_GROUPS
-            or row_groups * ncol >= cls.FORWARDING_MIN_OUTPUTS
+            or cls.get_numel(row_nodes[0]) * itemsize >= cls.FORWARDING_MIN_TILE_BYTES
         )
 
     @classmethod
@@ -819,7 +818,7 @@ class MixOrderReduction:
             or not cls.row_groups_profitable(
                 row_groups, int(cls.get_numel_rnumel(row_node)[1]), common_reads
             )
-            or not cls.can_forward_tiles((row_node,), (outer_node,), row_groups)
+            or not cls.can_forward_tiles((row_node,), (outer_node,))
         ):
             return None
         return row_groups if cls._within_size_thresholds(row_node) else None
@@ -5512,9 +5511,7 @@ class FusedMixOrderReductions(FusedSchedulerNode):
                     row_nodes, outer_nodes = (node1, node2), other_nodes
                 else:
                     row_nodes, outer_nodes = other_nodes, (node1, node2)
-                if not MixOrderReduction.can_forward_tiles(
-                    row_nodes, outer_nodes, self.row_groups
-                ):
+                if not MixOrderReduction.can_forward_tiles(row_nodes, outer_nodes):
                     return False
                 if not MixOrderReduction.reads_as_row_groups(row_nodes, outer_nodes):
                     return False

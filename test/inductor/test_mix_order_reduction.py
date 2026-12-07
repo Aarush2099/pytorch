@@ -2563,9 +2563,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
     @parametrize(
         "shape, rejected_by",
         (
-            subtest(((8192, 16, 64), None), name="16_row_groups"),
-            subtest(((4096, 8, 256), None), name="2048_outer_outputs"),
-            subtest(((8192, 8, 128), "can_forward_tiles"), name="few_groups"),
+            subtest(((8192, 16, 128), None), name="large_tile"),
+            subtest(((8192, 8, 128), "can_forward_tiles"), name="small_tile"),
             # rows of 32 share no input, so the 16-bit floor applies
             subtest(((8192, 32, 32), "row_groups_profitable"), name="narrow_rows"),
         ),
@@ -2591,7 +2590,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
             torch._dynamo.reset()
             metrics.reset()
             with mock.patch.multiple(
-                MixOrderReduction, FORWARDING_MIN_ROW_GROUPS=1, ROW_GROUPS_MIN_COLS=1
+                MixOrderReduction, FORWARDING_MIN_TILE_BYTES=0, ROW_GROUPS_MIN_COLS=1
             ):
                 (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(2))
         self.assertEqual(len(self.kernel_outputs(kernel)), 1)
@@ -2845,8 +2844,8 @@ class MixOrderReductionRowGroupsTest(TestBase):
 
     def test_row_groups_join_with_tile_keeps_thresholds(self):
         # (p * dy).sum(0) joins the pair of the row side and dy.sum(0) only if
-        # forwarding p pays off, as for a first pairing; with 8 groups of 128,
-        # it does not and p stays stored.
+        # forwarding p pays off, as for a first pairing. The tile of 8 groups of
+        # 128 is too small, so p stays stored.
         def f(parts, x, rstd, w):
             dx, _, p = _row_groups_rms_norm_bwd_of_cat(parts, x, rstd, w)
             dy = torch.cat(parts, 1).to(w.dtype)
@@ -2859,7 +2858,7 @@ class MixOrderReductionRowGroupsTest(TestBase):
             self.assertEqual(len(self.kernel_outputs(kernel)), 2)
             torch._dynamo.reset()
             metrics.reset()
-            with mock.patch.object(MixOrderReduction, "FORWARDING_MIN_ROW_GROUPS", 1):
+            with mock.patch.object(MixOrderReduction, "FORWARDING_MIN_TILE_BYTES", 0):
                 (kernel,) = self.check_row_groups(f, args, 1, tol=self.dx_tol(3))
             self.assertEqual(len(self.kernel_outputs(kernel)), 1)
 
