@@ -2089,7 +2089,10 @@ avoid_32bit_indexing_guards: bool = False
 # as without this flag. Unbacked sizes, which have no hint to guard on, already get one
 # 64-bit kernel with no guard; for them, this adds the second compile to get 32-bit
 # speed when the sizes fit.
-# So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
+# So far covers Triton pointwise, reduction and combo (foreach) kernels, except combo
+# kernels with combo_kernel_per_subkernel_blocks. For combo kernels, which nodes share a
+# combo kernel and each sub-kernel's tiling are also chosen from the example's sizes,
+# and both versions use them.
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
 # assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
 # wrapper or triton.autotune_at_compile_time.

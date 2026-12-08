@@ -10113,7 +10113,7 @@ class TritonScheduling(SIMDScheduling):
             )
 
             # pyrefly: ignore [bad-assignment]
-            for src_code, kernel, node_group in kernel_code_list:
+            for src_codes, kernel, node_group in kernel_code_list:
                 fused_node_lists = [node.get_nodes() for node in node_group]
                 names = [n.get_name() for nodes in fused_node_lists for n in nodes]
 
@@ -10126,8 +10126,14 @@ class TritonScheduling(SIMDScheduling):
                     file_list.append(path)
                     continue
 
-                if src_code is None:
-                    raise AssertionError("src_code must not be None")
+                # Code built only to be benchmarked has one version, even for a kernel
+                # that would otherwise get an int32 and an int64 version.
+                if src_codes is None or len(src_codes) != 1:
+                    raise AssertionError(
+                        "expected one benchmark source, got "
+                        f"{None if src_codes is None else len(src_codes)}"
+                    )
+                (src_code,) = src_codes
                 src_code = src_code.replace(str(Placeholder.KERNEL_NAME), "triton_")
                 mod = PyCodeCache.load(src_code)
 
