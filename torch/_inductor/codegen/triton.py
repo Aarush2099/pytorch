@@ -10126,8 +10126,9 @@ class TritonScheduling(SIMDScheduling):
                     file_list.append(path)
                     continue
 
-                # Code built only to be benchmarked has one version, even for a kernel
-                # that would otherwise get an int32 and an int64 version.
+                # Code built only to be benchmarked has one version: for a kernel that
+                # would otherwise get an int32 and an int64 version, the int32 one,
+                # which is what the example's sizes launch.
                 if src_codes is None or len(src_codes) != 1:
                     raise AssertionError(
                         "expected one benchmark source, got "
