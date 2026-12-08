@@ -2957,6 +2957,59 @@ class triton:
         os.environ.get("TORCHINDUCTOR_SM100_OUTER_REDUCTION_R0_BLOCK_8", "0") == "1"
     )
 
+    # Extra autotune configs for Triton kernels, returned by the default
+    # InductorChoices.extra_triton_configs, which documents the config fields.
+    # Keys are the kernel's heuristic, then "_<n>D" for pointwise kernels, then
+    # its hint if it has one.
+    #
+    # Recommended setting for B300/GB300 (compute capability 10.3), derived from
+    # comprehensively benchmarking the inductor kernels of 13 top internal Ads
+    # ranking models on GB300. Every kernel was timed over a grid of block sizes
+    # and warp counts. For each kernel type, the 3 configs below and the one that
+    # heuristics/triton_codegen adds by default on compute capability 10.0 and
+    # 10.3 are the 4 configs that saved the most kernel time in total; the 3 are
+    # listed in order of added saving. They are not on by default because every
+    # added config is compiled before autotuning, which lengthens cold compiles.
+    # Enable them per model by setting this option to:
+    #   {
+    #       "reduction_INNER": [
+    #           {"x": 1, "r": 4096, "num_warps": 16},
+    #           {"x": 1, "r": 2048, "num_warps": 4},
+    #           {"x": 1, "r": 2048, "num_warps": 16},
+    #       ],
+    #       "reduction_OUTER": [
+    #           {"x": 64, "r": 8, "num_warps": 2},
+    #           {"x": 8, "r": 128, "num_warps": 4},
+    #           {"x": 128, "r": 8, "num_warps": 2},
+    #       ],
+    #       "reduction_DEFAULT": [
+    #           {"x": 32, "r": 16, "num_warps": 4},
+    #           {"x": 2, "r": 1024, "num_warps": 2},
+    #           {"x": 128, "r": 8, "num_warps": 2},
+    #       ],
+    #       "persistent_reduction_INNER": [
+    #           {"x": 4, "num_warps": 1},
+    #           {"x": 8, "num_warps": 1},
+    #           {"x": 1, "num_warps": 2},
+    #       ],
+    #       "pointwise_1D": [
+    #           {"x": 4096, "num_warps": 4},
+    #           {"x": 128, "num_warps": 4},
+    #           {"x": 512, "num_warps": 4},
+    #       ],
+    #       "pointwise_2D_SQUARE": [
+    #           {"x": 32, "y": 16, "num_warps": 16},
+    #           {"x": 64, "y": 64, "num_warps": 8},
+    #           {"x": 64, "y": 32, "num_warps": 16},
+    #       ],
+    #       "pointwise_2D_DEFAULT": [
+    #           {"x": 64, "y": 64, "num_warps": 4},
+    #           {"x": 32, "y": 64, "num_warps": 4},
+    #           {"x": 64, "y": 16, "num_warps": 4},
+    #       ],
+    #   }
+    extra_autotune_configs: dict[str, list[dict[str, int]]] = {}
+
 
 class aot_inductor:
     """

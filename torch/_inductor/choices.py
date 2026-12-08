@@ -31,7 +31,7 @@ from .heuristics.template.triton import (
 from .kernel_inputs import KernelInputs, MMKernelInputs
 from .kernel_template_choice import make_ktc_generator
 from .metrics import get_metric_table, is_metric_table_enabled
-from .runtime.hints import DeviceProperties, ReductionHint
+from .runtime.hints import DeviceProperties, ReductionHint, TileHint, TritonMeta
 from .scheduler import BaseSchedulerNode, Scheduler, WhyNoFuse
 from .select_algorithm import ExternKernelChoice
 from .utils import (
@@ -574,6 +574,34 @@ class InductorChoices:
     ) -> dict[str, Any]:
         """Hook to change the kwargs passed to TritonKernel, used to apply fixed configurations"""
         return kernel_kwargs
+
+    def extra_triton_configs(
+        self,
+        heuristic: str,
+        size_hints: dict[str, int],
+        hint: ReductionHint | TileHint | None,
+        triton_meta: TritonMeta,
+        inductor_meta: dict[str, Any],
+    ) -> list[dict[str, int]]:
+        """Hook to add autotuning configs to a Triton kernel, called once per kernel
+        at codegen. ``heuristic`` names the kernel's triton_heuristics function, such
+        as "pointwise", "reduction" or "persistent_reduction", and ``hint`` is its
+        reduction hint, or its tile hint for 2D pointwise kernels.
+
+        The configs reach the runtime heuristics through
+        inductor_meta["extra_autotune_configs"]. Each holds keyword arguments for the
+        function that builds the heuristic's own configs from size_hints: make_config
+        (x, r, num_warps) for reduction, triton_config_reduction (x, num_warps;
+        R0_BLOCK is the whole row) for persistent_reduction without a y dimension, and
+        triton_config (x, y, num_warps) for pointwise. The default returns the
+        matching entry of config.triton.extra_autotune_configs.
+        """
+        key = heuristic
+        if heuristic == "pointwise":
+            key += f"_{len(size_hints)}D"
+        if hint is not None:
+            key += f"_{hint.name}"
+        return config.triton.extra_autotune_configs.get(key, [])
 
     def override_best_choice(
         self,

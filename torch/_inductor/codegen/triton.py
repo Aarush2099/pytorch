@@ -66,6 +66,7 @@ from ..runtime.hints import (
     get_warp_size,
     native_matmul_persistent_rblock,
     ReductionHint,
+    TileHint,
     TRITON_MAX_BLOCK,
     TRITON_MAX_MIX_ORDER_XBLOCK,
     TRITON_MAX_RSPLIT,
@@ -8253,6 +8254,17 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return "reduction"
         return "pointwise"
 
+    def _add_extra_configs(
+        self,
+        size_hints: dict[str, int],
+        hint: ReductionHint | TileHint | None,
+        triton_meta: TritonMeta,
+    ) -> None:
+        if extra_configs := V.choices.extra_triton_configs(
+            self._get_heuristic(), size_hints, hint, triton_meta, self.inductor_meta
+        ):
+            self.inductor_meta["extra_autotune_configs"] = extra_configs
+
     @classmethod
     def gen_driver_setup(cls, device_type: str) -> str:
         """
@@ -8808,6 +8820,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             """
         elif self.inside_reduction:
             reduction_hint = self.features.get_reduction_hint(self.tiling_scores)
+            self._add_extra_configs(size_hints, reduction_hint, triton_meta)
             heuristics_line = f"""
                 @triton_heuristics.{self._get_heuristic()}(
                     size_hints={size_hints!r},
@@ -8820,6 +8833,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             """
         else:
             hint = select_tile_hint(size_hints, signature)
+            self._add_extra_configs(size_hints, hint, triton_meta)
             tile_hint = f"tile_hint=TileHint.{hint.name}," if hint is not None else ""
             heuristics_line = f"""
                 @triton_heuristics.{self._get_heuristic()}(
