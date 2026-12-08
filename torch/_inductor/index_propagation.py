@@ -150,12 +150,9 @@ class SymPyOps:
 
     @staticmethod
     def mod(x: TypedExpr, y: TypedExpr) -> TypedExpr | None:
-        result_type = torch.promote_types(x.dtype, y.dtype)
-        if not is_integer_dtype(result_type):
-            return NotImplemented
-
-        result_expr = ModularIndexing(x.expr, sympy.S.One, y.expr)
-        return TypedExpr(result_expr, result_type)
+        # C (truncated) and Python (floored) modulo agree only when the operand
+        # signs agree, which is exactly when remainder emits ModularIndexing
+        return SymPyOps.remainder(x, y)
 
     @staticmethod
     def remainder(x: TypedExpr, y: TypedExpr) -> TypedExpr | None:

@@ -2425,6 +2425,14 @@ class CommonTemplate:
         self.assertEqual(expect, actual)
         self.assertEqual(actual, repeat(x, 3))
 
+    def test_index_propagation_fmod(self):
+        def fn(x):
+            # fmod keeps the sign of the dividend, so the index wraps from the end
+            i = torch.arange(x.shape[0], device=x.device) - 5
+            return x[torch.fmod(i, 3)]
+
+        self.common(fn, (torch.randn(8),))
+
     def test_index_propagation_abs(self):
         def reflection_pad_left(x, n):
             # e.g. x=[1, 2, 3], n=2 => returns [3, 2, 1, 2, 3]
@@ -10615,6 +10623,14 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         shape = [1, 2, 6, 6]
         self.common(fn, (torch.randn(shape), torch.randn(shape)))
+
+    def test_fmod_remainder_int_signs(self):
+        def fn(a, b):
+            return torch.fmod(a, b), torch.remainder(a, b)
+
+        a = torch.tensor([-7, -5, -6, -1, 0, 1, 5, 7], dtype=torch.int64)
+        b = torch.tensor([3, -3, 3, 4, 3, -4, 3, -3], dtype=torch.int64)
+        self.common(fn, (a, b))
 
     def test_fmod_zero_dim(self):
         def fn(a, b):
