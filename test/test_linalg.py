@@ -11670,6 +11670,15 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             run({"PYTORCH_TUNABLEOP_NEAREST_MATCH_ENABLED": "no"}), ("True", "True")
         )
 
+    @dtypes(torch.float32)
+    def test_is_managed_tunableop(self, device, dtype):
+        # Only C++ serving code turns managed mode on, so this process keeps
+        # the process-wide switch.
+        self.assertFalse(torch.cuda.tunable.is_managed())
+        with self._tunableop_ctx():
+            torch.cuda.tunable.enable(True)
+            self.assertTrue(torch.cuda.tunable.is_enabled())
+
     @dtypes(torch.float16, torch.float32)
     def test_numerical_check_accuracy_tunableop(self, device, dtype):
         shapes = [(127, 193, 61), (251, 317, 73), (89, 149, 41)]

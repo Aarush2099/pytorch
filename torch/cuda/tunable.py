@@ -187,7 +187,9 @@ Tuning Context
 The behavior of TunableOp is currently manipulated through environment
 variables, the C++ interface of at::cuda::tunable::getTuningContext(), or the
 torch.cuda.tunable python interfaces. The environment variables take precedence
-over any setting you manipulate using the C++ or Python APIs.
+over any setting you manipulate using the C++ or Python APIs. In a process that
+uses managed TunableOp (see :func:`is_managed`), neither applies: each call's
+binding decides whether TunableOp results are used.
 
 Environment Variable Interface
 ------------------------------
@@ -218,6 +220,7 @@ _DYN_BATCH_BIT = 1 << 3
 __all__ = [
     "enable",
     "is_enabled",
+    "is_managed",
     "tuning_enable",
     "tuning_is_enabled",
     "record_untuned_enable",
@@ -252,6 +255,19 @@ def enable(val: bool = True) -> None:
 def is_enabled() -> bool:
     r"""Returns whether the TunableOp feature is enabled."""
     return torch._C._cuda_tunableop_is_enabled()  # type: ignore[attr-defined]
+
+
+def is_managed() -> bool:
+    r"""Returns whether this process uses managed TunableOp.
+
+    Managed mode is turned on from C++ by a serving process with
+    ``at::InitializeManagedTunableOp()`` and cannot be turned off. Once it is
+    on, each call's binding decides whether TunableOp results are used, the
+    other functions in this module and the ``PYTORCH_TUNABLEOP_*`` environment
+    variables that enable TunableOp, tuning, recording or a results file have
+    no effect, and :func:`is_enabled` reports the current thread's binding.
+    """
+    return torch._C._cuda_tunableop_is_managed()  # type: ignore[attr-defined]
 
 
 def tuning_enable(val: bool = True) -> None:
