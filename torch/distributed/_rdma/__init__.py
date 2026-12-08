@@ -22,6 +22,8 @@ if _HAS_BINDINGS:
         open_device,
         PortAttr,
         ProtectionDomain,
+        QPInfo,
+        QueuePair,
         RdmaError,
         unavailable_reason,
         WorkCompletion,
@@ -42,6 +44,9 @@ __all__ = [
     "PortAttr",
     "PortState",
     "ProtectionDomain",
+    "QPInfo",
+    "QPState",
+    "QueuePair",
     "RdmaError",
     "WCOpcode",
     "WCStatus",
@@ -61,6 +66,16 @@ class AccessFlags(IntFlag):
     REMOTE_READ = 1 << 2
     REMOTE_ATOMIC = 1 << 3
     RELAXED_ORDERING = 1 << 20
+
+
+class QPState(IntEnum):
+    RESET = 0
+    INIT = 1
+    RTR = 2
+    RTS = 3
+    SQD = 4
+    SQE = 5
+    ERR = 6
 
 
 class MTU(IntEnum):

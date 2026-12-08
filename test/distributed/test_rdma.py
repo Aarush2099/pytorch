@@ -80,6 +80,11 @@ class Endpoint:
     def __init__(self, name: str) -> None:
         self.ctx = rdma.open_device(name)
         self.pd = self.ctx.alloc_pd()
+        self.send_cq = self.ctx.create_cq(64)
+        self.recv_cq = self.ctx.create_cq(64)
+        self.qp = self.pd.create_qp(
+            self.send_cq, self.recv_cq, max_send_wr=32, max_recv_wr=32
+        )
         self.mrs: list[rdma.MemoryRegion] = []
 
     def register(self, tensor: torch.Tensor) -> "rdma.MemoryRegion":
@@ -91,7 +96,7 @@ class Endpoint:
         return mr
 
     def close(self) -> None:
-        for obj in (*self.mrs, self.pd, self.ctx):
+        for obj in (*self.mrs, self.qp, self.send_cq, self.recv_cq, self.pd, self.ctx):
             obj.close()
 
 
@@ -157,12 +162,28 @@ class TestRdmaVerbs(TestCase):
             rdma.DEFAULT_MR_ACCESS & ~rdma.AccessFlags.RELAXED_ORDERING,
         )
 
+    def test_qp_info_bytes(self):
+        info = rdma.QPInfo(
+            qp_num=0x123456, psn=7, lid=3, gid=bytes(range(16)), port=1, mtu=5
+        )
+        data = info.to_bytes()
+        self.assertEqual(len(data), 28)
+        self.assertEqual(rdma.QPInfo.from_bytes(data), info)
+        self.assertEqual(rdma.QPInfo.from_bytes(data).gid, bytes(range(16)))
+        with self.assertRaisesRegex(ValueError, "28 bytes"):
+            rdma.QPInfo.from_bytes(data[:-1])
+        with self.assertRaisesRegex(ValueError, "mtu"):
+            rdma.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(16), port=1, mtu=6)
+        with self.assertRaisesRegex(ValueError, "16 bytes"):
+            rdma.QPInfo(qp_num=1, psn=0, lid=0, gid=bytes(4), port=1, mtu=5)
+
     def test_close_order(self):
         ctx = rdma.open_device(DEVICES[0])
         pd = ctx.alloc_pd()
         cq = ctx.create_cq(16)
         self.assertGreaterEqual(cq.cqe, 16)
         self.assertEqual(cq.poll(), [])
+        qp = pd.create_qp(cq, cq)
         buf = torch.zeros(1024, dtype=torch.uint8)
         mr = pd.reg_mr(buf.data_ptr(), buf.nbytes)
         self.assertEqual((mr.iova, mr.length), (buf.data_ptr(), buf.nbytes))
@@ -170,7 +191,9 @@ class TestRdmaVerbs(TestCase):
             ctx.close()
         with self.assertRaisesRegex(RuntimeError, "Close them first"):
             pd.close()
-        for obj in (mr, cq, pd, ctx):
+        with self.assertRaisesRegex(RuntimeError, "Close them first"):
+            cq.close()
+        for obj in (mr, qp, cq, pd, ctx):
             obj.close()
             self.assertTrue(obj.closed)
             obj.close()
@@ -178,6 +201,15 @@ class TestRdmaVerbs(TestCase):
             mr.lkey
         with self.assertRaisesRegex(RuntimeError, "closed"):
             ctx.alloc_pd()
+
+    def test_objects_free_in_any_order(self):
+        ctx = rdma.open_device(DEVICES[0])
+        pd = ctx.alloc_pd()
+        cq = ctx.create_cq(16)
+        qp = pd.create_qp(cq, cq)
+        del ctx, pd, cq
+        self.assertGreater(qp.qp_num, 0)
+        del qp
 
     def test_bad_arguments(self):
         with self.assertRaisesRegex(ValueError, "no RDMA device has the name"):
@@ -204,6 +236,17 @@ class TestRdmaVerbs(TestCase):
                 pd.reg_dmabuf_mr(0, 4096, 0, fd)
         with self.assertRaisesRegex(rdma.RdmaError, "ibv_query_gid"):
             ctx.query_gid(PORT, 1 << 20)
+        cq = ctx.create_cq(16)
+        self.addCleanup(cq.close)
+        other = rdma.open_device(DEVICES[-1])
+        self.addCleanup(other.close)
+        other_cq = other.create_cq(16)
+        self.addCleanup(other_cq.close)
+        if other.name != ctx.name:
+            with self.assertRaisesRegex(ValueError, "must belong to the context"):
+                pd.create_qp(other_cq, other_cq)
+        qp = pd.create_qp(cq, cq)
+        self.addCleanup(qp.close)
 
 
 @unittest.skipIf(not DEVICES, "needs an active RDMA device")
