@@ -3376,13 +3376,16 @@ class SubgraphLowering(GraphLowering):
         # The caller wraps the HOP in the pool active at that call site. An
         # operation tagged with the body's captured ambient pool inherits the
         # caller's pool. Other pool annotations still select their own pools.
-        # The AOT retrace records the captured pool on the FX output, outside
-        # any scopes entered by the body. AOTAutograd preserves that annotation
-        # when partitioning invoke_subgraph. Reused bodies can outlive the
-        # original call site, so prefer it over the current caller's annotation.
-        self.inherited_mempool = self._get_node_mempool(self.graph.output_node())
-        if self.inherited_mempool is None and parent.current_node is not None:
-            self.inherited_mempool = self._get_node_mempool(parent.current_node)
+        # Dynamo records the capture pool of invoke_subgraph bodies explicitly.
+        # AOT caches their retraces across callers and preserves this metadata
+        # when partitioning. Other HOPs trace their bodies at each call site.
+        meta = cast(torch.fx.GraphModule, self.module).meta
+        if "captured_mempool" in meta:
+            self.inherited_mempool = meta["captured_mempool"]
+        else:
+            self.inherited_mempool = self._get_node_mempool(self.graph.output_node())
+            if self.inherited_mempool is None and parent.current_node is not None:
+                self.inherited_mempool = self._get_node_mempool(parent.current_node)
         # Donation indices use the parent graph's placeholder ordering, not ours.
         self.bw_donated_idxs = None
 

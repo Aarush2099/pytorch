@@ -750,6 +750,10 @@ def _copy_metadata_to_bw_nodes_in_subgraph(
     fx_g: torch.fx.GraphModule, fwd_seq_nr_to_node: dict[str, torch.fx.Node]
 ) -> None:
     """Copy metadata from forward nodes to backward nodes in a single subgraph."""
+    local_fwd_nodes: dict[str, torch.fx.Node] = {}
+    if "captured_mempool" in fx_g.meta:
+        _collect_fwd_nodes_from_subgraph(fx_g, local_fwd_nodes)
+
     for node in fx_g.graph.nodes:
         annotation_log.debug("node: %s", node.name)
         seq_nr = node.meta.get("seq_nr")
@@ -769,14 +773,22 @@ def _copy_metadata_to_bw_nodes_in_subgraph(
             node.meta["fwd_nn_module_stack"] = fwd_node.meta.get("nn_module_stack")
             node.meta["fwd_source_fn_stack"] = fwd_node.meta.get("source_fn_stack")
             # TODO: better to change to a specific field of custom?
-            custom = fwd_node.meta.get("custom")
-            if custom is not None:
-                # Merge rather than overwrite so bw-only keys survive
-                # fw keys win on conflict.
-                node.meta["custom"] = {
-                    **node.meta.get("custom", {}),
-                    **copy.deepcopy(custom),
-                }
+            custom = copy.deepcopy(fwd_node.meta.get("custom") or {})
+            if "captured_mempool" in fx_g.meta and fwd_node.graph is not node.graph:
+                # A sequence number can match a caller's node (e.g. for a
+                # passthrough gradient clone). Only the body's forward nodes
+                # can supply a pool annotation for its backward operations.
+                local_fwd = local_fwd_nodes.get(node.meta["seq_nr"])
+                local_custom: dict[str, Any] = (
+                    local_fwd.meta.get("custom", {}) if local_fwd is not None else {}
+                )
+                for key in ("mempool", "mempool_device"):
+                    custom.pop(key, None)
+                    if key in local_custom:
+                        custom[key] = local_custom[key]
+            if custom:
+                # Merge rather than overwrite so bw-only keys survive.
+                node.meta["custom"] = {**node.meta.get("custom", {}), **custom}
 
 
 def copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:

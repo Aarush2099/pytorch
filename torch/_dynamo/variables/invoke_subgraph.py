@@ -1325,6 +1325,14 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 ):
                     return submodule_name
 
+        # The same body can be reused under a different CUDA MemPool.
+        custom = torch.fx.traceback.get_current_meta().get("custom", {})
+        body_gmod.meta["captured_mempool"] = (
+            (custom["mempool"], custom["mempool_device"])
+            if "mempool" in custom
+            else None
+        )
+
         body_name = super().install_subgraph_in_output_graph(
             tx, fn_vt, fn_args_vt, kwargs, body_gmod, "subgraph"
         )

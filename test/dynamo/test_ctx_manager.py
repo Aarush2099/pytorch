@@ -2744,10 +2744,78 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
         # A dead first call must leave no segments, including inactive blocks.
         self.assertEqual(first.snapshot(include_traces=False), [])
         if requires_grad:
-            self.assertEqual(
-                torch.autograd.grad(result.sum(), x),
-                torch.autograd.grad(expected.sum(), x),
+            (grad,) = torch.autograd.grad(result.sum(), x)
+            self.assertEqual((grad,), torch.autograd.grad(expected.sum(), x))
+            self._assert_tensor_in_pool(grad, second)
+            self.assertEqual(first.snapshot(include_traces=False), [])
+        self.assertEqual(first.use_count(), 1)
+        self.assertEqual(second.use_count(), 1)
+
+    @requires_cuda_and_triton
+    @parametrize("use_second_pool", (False, True))
+    def test_cuda_use_mem_pool_reused_subgraph_in_cond_inductor(self, use_second_pool):
+        first, second = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        @torch.compiler.nested_compile_region
+        def region(x):
+            return x.sin()
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(x):
+            with torch.cuda.use_mem_pool(first):
+                top = region(x)
+            pred = x.sum() > 0
+            with (
+                torch.cuda.use_mem_pool(second)
+                if use_second_pool
+                else contextlib.nullcontext()
+            ):
+                out = torch.cond(pred, region, torch.cos, (x,))
+            return top, out
+
+        x = torch.ones(16, device="cuda")
+        top, out = fn(x)
+        expected = x.sin()
+        self.assertEqual((top, out), (expected, expected))
+        self._assert_tensor_in_pool(top, first)
+        if use_second_pool:
+            self._assert_tensor_in_pool(out, second)
+        else:
+            self.assertNotIn(
+                out.data_ptr(),
+                [
+                    block["address"]
+                    for segment in first.snapshot(include_traces=False)
+                    for block in segment["blocks"]
+                ],
             )
+
+    @requires_cuda_and_triton
+    def test_cuda_use_mem_pool_reused_subgraph_passthrough_grad_inductor(self):
+        first, second = torch.cuda.MemPool(), torch.cuda.MemPool()
+
+        @torch.compiler.nested_compile_region
+        def region(x, y):
+            return x.sin() + y
+
+        @torch.compile(backend="inductor", fullgraph=True)
+        def fn(x, y):
+            with torch.cuda.use_mem_pool(first):
+                region(x, y)  # Capture the shared body under the first pool.
+            with torch.cuda.use_mem_pool(second):
+                return region(region(x, y), y)
+
+        x = torch.randn(16, device="cuda", requires_grad=True)
+        y = torch.randn_like(x, requires_grad=True)
+        result = fn(x, y)
+        expected = (x.sin() + y).sin() + y
+        self.assertEqual(result, expected)
+        self._assert_tensor_in_pool(result, second)
+        tangent = torch.randn_like(result)
+        grads = torch.autograd.grad(result, (x, y), tangent)
+        self.assertEqual(grads, torch.autograd.grad(expected, (x, y), tangent))
+        self._assert_tensor_in_pool(grads[0], second)
+        self.assertEqual(first.snapshot(include_traces=False), [])
         self.assertEqual(first.use_count(), 1)
         self.assertEqual(second.use_count(), 1)
 
