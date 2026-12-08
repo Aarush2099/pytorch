@@ -43,6 +43,7 @@ from torch._subclasses.fake_tensor import (
     FakeTensorConverter,
     FakeTensorDeviceMismatchError,
     FakeTensorMode,
+    get_fake_mode,
     in_kernel_invocation_manager,
     is_fake_tensor,
     maybe_get_fake_constant,
@@ -53,6 +54,8 @@ from torch._subclasses.fake_tensor import (
     maybe_get_item_memo,
     maybe_get_real_tensor,
     MetadataMismatchError,
+    set_fake_constant,
+    set_fake_device,
     unset_fake_temporarily,
     UnsupportedOperatorException,
 )
@@ -208,6 +211,30 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.checkMetaProps(z, expected)
             self.assertTrue(is_fake_tensor(z))
             self.assertIs(maybe_get_fake_mode(z), mode)
+
+    def test_get_fake_mode(self):
+        with FakeTensorMode() as mode:
+            x = mode.from_tensor(torch.empty(2))
+        self.assertIs(get_fake_mode(x), mode)
+        with self.assertRaisesRegex(AttributeError, "not a fake tensor"):
+            get_fake_mode(torch.empty(2))
+
+    def test_set_fake_constant(self):
+        c = torch.ones(2)
+        with FakeTensorMode() as mode:
+            x = mode.from_tensor(torch.empty(2))
+        set_fake_constant(x, c)
+        self.assertIs(maybe_get_fake_constant(x), c)
+        with self.assertRaisesRegex(AttributeError, "not a fake tensor"):
+            set_fake_constant(torch.empty(2), c)
+
+    def test_set_fake_device(self):
+        with FakeTensorMode() as mode:
+            x = mode.from_tensor(torch.empty(2))
+        set_fake_device(x, torch.device("cuda:0"))
+        self.assertEqual(maybe_get_fake_device(x), torch.device("cuda:0"))
+        with self.assertRaisesRegex(AttributeError, "not a fake tensor"):
+            set_fake_device(torch.empty(2), torch.device("cuda:0"))
 
     def test_sparse_compressed_tensor_creation(self):
         def csr():
@@ -696,6 +723,27 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             self.assertEqual(cnt.frame_count, 2)
             self.assertIs(type(f(torch.randn(2))), MyParam)
             self.assertEqual(cnt.frame_count, 2)
+        finally:
+            torch._dynamo.reset()
+
+    @skipIfTorchDynamo("uses torch.compile")
+    def test_compile_isinstance_fake_tensor(self):
+        # isinstance(x, FakeTensor) must match eager for a fake input, and a graph
+        # traced for a real input must not be reused for a fake one
+        def fn(x):
+            return x + 1, isinstance(x, FakeTensor)
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        f = torch.compile(fn, backend=cnt, fullgraph=True)
+        try:
+            self.assertFalse(f(torch.randn(2))[1])
+            with FakeTensorMode():
+                self.assertTrue(f(torch.randn(2))[1])
+            self.assertEqual(cnt.frame_count, 2)
+            self.assertFalse(f(torch.randn(2))[1])
+            self.assertEqual(cnt.frame_count, 2)
+            # An ndarray input is a TensorVariable too, but is never fake
+            self.assertFalse(f(np.ones(2))[1])
         finally:
             torch._dynamo.reset()
 
