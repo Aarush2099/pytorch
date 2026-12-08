@@ -11239,6 +11239,41 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         )
 
     @skip_if_device(
+        lambda device: (device == "cpu" and IS_ARM64) or device == "mps",
+        "eager bilinear grid_sample on ARM64 CPU and MPS propagates NaN coordinates "
+        "instead of clipping them to 0 like the CUDA and x86 CPU kernels",
+    )
+    def test_grid_sampler_2d_nan_grid(self):
+        # https://github.com/pytorch/pytorch/issues/206899
+        def fn(a, b):
+            return tuple(
+                aten.grid_sampler_2d(a, b, interpolation, padding, align_corners)
+                for interpolation in (0, 1)  # bilinear, nearest
+                for padding in (1, 2)  # border, reflection
+                for align_corners in (False, True)
+            )
+
+        nan = float("nan")
+        inf = float("inf")
+        a = torch.arange(1, 17, dtype=torch.float32).reshape(1, 1, 4, 4)
+        b = torch.tensor(
+            [
+                [
+                    [
+                        [nan, nan],
+                        [nan, 0.3],
+                        [-0.5, nan],
+                        [0.25, -0.75],
+                        [2.5, -3.0],
+                        [inf, 0.3],
+                        [-inf, inf],
+                    ]
+                ]
+            ]
+        )
+        self.common(fn, (a, b))
+
+    @skip_if_device(
         lambda device: not device.startswith("cuda") and (not device.startswith("xpu")),
         "requires CUDA or XPU",
     )
