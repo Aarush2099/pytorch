@@ -23,6 +23,7 @@ from torch.testing._internal.common_quantized import (
     mxfp8_32x32_swizzle_f,
     to_blocked,
     to_mxfp as to_mxfp_reference,
+    to_nvfp4,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -43,6 +44,11 @@ from torch.testing._internal.mxfp8_test_utils import (
     assert_mxfp8_semantics,
     make_f32_to_e8m0_rceil_cases,
     make_mxfp8_semantic_cases,
+)
+from torch.testing._internal.nvfp4_test_utils import (
+    assert_nvfp4_semantics,
+    make_nvfp4_outer_scale_cases,
+    make_nvfp4_semantic_cases,
 )
 
 
@@ -1633,6 +1639,24 @@ class TestQuantizeTensorReference(TestCase):
             _f32_to_floatx_unpacked(input, FP4_EBITS, FP4_MBITS),
             torch.tensor([0x7, 0x7], dtype=torch.uint8),
         )
+
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_nvfp4_corner_case_bytes(self, dtype):
+        cases = make_nvfp4_semantic_cases(dtype, device="cpu")
+        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
+
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+        assert_nvfp4_semantics(qdata, scales, cases)
+
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_nvfp4_outer_scale_bytes(self, dtype):
+        cases = make_nvfp4_outer_scale_cases(dtype, device="cpu")
+        scales, qdata = to_nvfp4(cases.inputs, cases.precalculated_scale)
+
+        self.assertEqual(scales.dtype, torch.float8_e4m3fn)
+        self.assertEqual(qdata.dtype, torch.float4_e2m1fn_x2)
+        assert_nvfp4_semantics(qdata, scales, cases)
 
     @parametrize("blocksize", (16, 32))
     @parametrize("batched", (False, True))
