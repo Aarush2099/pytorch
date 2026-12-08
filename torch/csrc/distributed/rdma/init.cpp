@@ -125,6 +125,23 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def_readonly("atomic_cap", &DeviceAttr::atomicCap)
       .def_readonly("phys_port_cnt", &DeviceAttr::physPortCnt);
 
+  py::class_<WorkCompletion>(m, "WorkCompletion")
+      .def_readonly("wr_id", &WorkCompletion::wrId)
+      .def_readonly("status", &WorkCompletion::status)
+      .def_readonly("opcode", &WorkCompletion::opcode)
+      .def_readonly("vendor_err", &WorkCompletion::vendorErr)
+      .def_readonly("byte_len", &WorkCompletion::byteLen)
+      .def_readonly("imm_data", &WorkCompletion::immData)
+      .def_readonly("qp_num", &WorkCompletion::qpNum)
+      .def_readonly("wc_flags", &WorkCompletion::wcFlags)
+      .def_property_readonly("status_str", &WorkCompletion::statusStr)
+      .def("__repr__", [](const WorkCompletion& w) {
+        return "WorkCompletion(wr_id=" + std::to_string(w.wrId) +
+            ", status=" + std::to_string(w.status) +
+            ", opcode=" + std::to_string(w.opcode) +
+            ", byte_len=" + std::to_string(w.byteLen) + ")";
+      });
+
   py::class_<Context, std::shared_ptr<Context>>(m, "Context")
       .def_property_readonly("name", &Context::name)
       .def_property_readonly("closed", &Context::closed)
@@ -146,6 +163,13 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def(
           "alloc_pd",
           [](Context& c) { return releaseGilOnDelete(c.allocPd()); },
+          NoGil())
+      .def(
+          "create_cq",
+          [](Context& c, int cqe) {
+            return releaseGilOnDelete(c.createCq(cqe));
+          },
+          py::arg("cqe"),
           NoGil())
       .def("__repr__", [](Context& c) {
         return "Context(name='" + c.name() + "')";
@@ -194,6 +218,14 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
       .def_property_readonly("length", &MemoryRegion::length)
       .def_property_readonly("lkey", &MemoryRegion::lkey)
       .def_property_readonly("rkey", &MemoryRegion::rkey);
+
+  py::class_<CompletionQueue, std::shared_ptr<CompletionQueue>>(
+      m, "CompletionQueue")
+      .def_property_readonly("closed", &CompletionQueue::closed)
+      .def("close", &CompletionQueue::close, NoGil())
+      .def_property_readonly("cqe", &CompletionQueue::cqe)
+      .def(
+          "poll", &CompletionQueue::poll, py::arg("max_entries") = 16, NoGil());
 
   Py_RETURN_TRUE;
 }
