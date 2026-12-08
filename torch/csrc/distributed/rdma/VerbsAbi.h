@@ -3,11 +3,12 @@
 #include <cstddef>
 #include <cstdint>
 
-// Binary layouts of the libibverbs objects that this library uses. They match
-// the public rdma-core header <infiniband/verbs.h>, which keeps these layouts
-// stable. We define them here so that the build does not need the rdma-core
-// headers. Objects that the library allocates (ibv_context, ibv_qp, ibv_cq)
-// declare only the leading fields that we read.
+// Binary layouts of the libibverbs and libmlx5 objects that this library uses.
+// They match the public rdma-core headers <infiniband/verbs.h> and
+// <infiniband/mlx5dv.h>, which keep these layouts stable. We define them here
+// so that the build does not need the rdma-core headers. Objects that the
+// library allocates (ibv_context, ibv_qp, ibv_cq, ...) declare only the leading
+// fields that we read.
 
 namespace torch::distributed::rdma::abi {
 
@@ -330,5 +331,62 @@ constexpr int IBV_WR_ATOMIC_FETCH_AND_ADD = 6;
 constexpr unsigned int IBV_SEND_SIGNALED = 1 << 1;
 
 constexpr unsigned int IBV_ACCESS_RELAXED_ORDERING = 1 << 20;
+
+struct mlx5dv_qp {
+  uint32_t* dbrec;
+  struct {
+    void* buf;
+    uint32_t wqe_cnt;
+    uint32_t stride;
+  } sq;
+  struct {
+    void* buf;
+    uint32_t wqe_cnt;
+    uint32_t stride;
+  } rq;
+  struct {
+    void* reg;
+    uint32_t size;
+  } bf;
+  uint64_t comp_mask;
+  int64_t uar_mmap_offset;
+  uint32_t tirn;
+  uint32_t tisn;
+  uint32_t rqn;
+  uint32_t sqn;
+  uint64_t tir_icm_addr;
+};
+
+struct mlx5dv_cq {
+  void* buf;
+  uint32_t* dbrec;
+  uint32_t cqe_cnt;
+  uint32_t cqe_size;
+  void* cq_uar;
+  uint32_t cqn;
+  uint64_t comp_mask;
+};
+
+// libmlx5 reads only the members named by the object type mask.
+struct mlx5dv_obj {
+  struct {
+    ibv_qp* in;
+    mlx5dv_qp* out;
+  } qp;
+  struct {
+    ibv_cq* in;
+    mlx5dv_cq* out;
+  } cq;
+  struct {
+    void* in;
+    void* out;
+  } other[6];
+};
+
+constexpr uint64_t MLX5DV_OBJ_QP = 1 << 0;
+constexpr uint64_t MLX5DV_OBJ_CQ = 1 << 1;
+
+constexpr int MLX5_RCV_DBR = 0;
+constexpr int MLX5_SND_DBR = 1;
 
 } // namespace torch::distributed::rdma::abi

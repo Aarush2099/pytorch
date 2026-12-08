@@ -31,6 +31,7 @@ class TORCH_API RdmaError : public std::runtime_error {
 TORCH_API bool isAvailable();
 TORCH_API std::string unavailableReason();
 TORCH_API bool hasDmabuf();
+TORCH_API bool hasMlx5();
 
 using Gid = std::array<uint8_t, 16>;
 
@@ -97,6 +98,32 @@ struct TORCH_API WorkCompletion {
   unsigned int wcFlags;
 
   std::string statusStr() const;
+};
+
+struct Mlx5CqInfo {
+  uint64_t buf;
+  uint64_t dbrec;
+  uint32_t cqeCnt;
+  uint32_t cqeSize;
+  uint32_t cqn;
+};
+
+// Host addresses of the mlx5 queues of one RC queue pair, for code that writes
+// WQEs, rings the doorbell, and polls CQEs itself (for example on a GPU).
+struct Mlx5QueueInfo {
+  uint32_t qpn;
+  uint64_t sqBuf;
+  uint32_t sqWqeCnt;
+  uint32_t sqStride;
+  uint64_t rqBuf;
+  uint32_t rqWqeCnt;
+  uint32_t rqStride;
+  uint64_t sqDbrec;
+  uint64_t rqDbrec;
+  uint64_t bfReg;
+  uint32_t bfSize;
+  Mlx5CqInfo sendCq;
+  Mlx5CqInfo recvCq;
 };
 
 TORCH_API std::vector<DeviceInfo> getDeviceList();
@@ -233,11 +260,13 @@ class TORCH_API CompletionQueue {
   abi::ibv_cq* handle();
   void addChild();
   void removeChild();
+  void setExternal();
 
  private:
   const std::shared_ptr<Context> context_;
   std::mutex mutex_;
   abi::ibv_cq* cq_;
+  bool external_{false};
   std::atomic<int> children_{0};
 };
 
@@ -303,6 +332,10 @@ class TORCH_API QueuePair {
       bool signaled);
   void postRecv(uint64_t wrId, uint64_t addr, uint32_t length, uint32_t lkey);
 
+  // After this call the queues belong to the caller: host post and poll
+  // calls fail on this queue pair and on its completion queues.
+  Mlx5QueueInfo mlx5QueueInfo();
+
  private:
   abi::ibv_qp* checked();
   void modify(abi::ibv_qp_attr& attr, int mask, const char* step);
@@ -315,6 +348,7 @@ class TORCH_API QueuePair {
   std::mutex mutex_;
   abi::ibv_qp* qp_;
   uint8_t port_{1};
+  bool external_{false};
 };
 
 } // namespace torch::distributed::rdma

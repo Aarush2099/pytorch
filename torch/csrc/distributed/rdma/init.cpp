@@ -96,6 +96,7 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
   m.def("is_available", &isAvailable)
       .def("unavailable_reason", &unavailableReason)
       .def("has_dmabuf", &hasDmabuf)
+      .def("has_mlx5", &hasMlx5)
       .def("get_device_list", &getDeviceList, NoGil())
       .def(
           "open_device",
@@ -200,6 +201,28 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
             ", opcode=" + std::to_string(w.opcode) +
             ", byte_len=" + std::to_string(w.byteLen) + ")";
       });
+
+  py::class_<Mlx5CqInfo>(m, "Mlx5CqInfo")
+      .def_readonly("buf", &Mlx5CqInfo::buf)
+      .def_readonly("dbrec", &Mlx5CqInfo::dbrec)
+      .def_readonly("cqe_cnt", &Mlx5CqInfo::cqeCnt)
+      .def_readonly("cqe_size", &Mlx5CqInfo::cqeSize)
+      .def_readonly("cqn", &Mlx5CqInfo::cqn);
+
+  py::class_<Mlx5QueueInfo>(m, "Mlx5QueueInfo")
+      .def_readonly("qpn", &Mlx5QueueInfo::qpn)
+      .def_readonly("sq_buf", &Mlx5QueueInfo::sqBuf)
+      .def_readonly("sq_wqe_cnt", &Mlx5QueueInfo::sqWqeCnt)
+      .def_readonly("sq_stride", &Mlx5QueueInfo::sqStride)
+      .def_readonly("rq_buf", &Mlx5QueueInfo::rqBuf)
+      .def_readonly("rq_wqe_cnt", &Mlx5QueueInfo::rqWqeCnt)
+      .def_readonly("rq_stride", &Mlx5QueueInfo::rqStride)
+      .def_readonly("sq_dbrec", &Mlx5QueueInfo::sqDbrec)
+      .def_readonly("rq_dbrec", &Mlx5QueueInfo::rqDbrec)
+      .def_readonly("bf_reg", &Mlx5QueueInfo::bfReg)
+      .def_readonly("bf_size", &Mlx5QueueInfo::bfSize)
+      .def_readonly("send_cq", &Mlx5QueueInfo::sendCq)
+      .def_readonly("recv_cq", &Mlx5QueueInfo::recvCq);
 
   py::class_<Context, std::shared_ptr<Context>>(m, "Context")
       .def_property_readonly("name", &Context::name)
@@ -395,7 +418,8 @@ PyObject* rdma_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
           py::arg("addr") = 0,
           py::arg("length") = 0,
           py::arg("lkey") = 0,
-          NoGil());
+          NoGil())
+      .def("mlx5_queue_info", &QueuePair::mlx5QueueInfo, NoGil());
 
   Py_RETURN_TRUE;
 }

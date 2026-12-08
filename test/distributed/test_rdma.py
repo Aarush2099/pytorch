@@ -292,6 +292,42 @@ class TestRdmaVerbs(TestCase):
             self.assertEqual(old.item(), expected)
         self.assertEqual(counter.item(), 26)
 
+    def test_mlx5_queue_info(self):
+        if not rdma.has_mlx5() or not DEVICES[0].startswith("mlx5"):
+            self.skipTest("needs an mlx5 device and libmlx5")
+        ep = Endpoint(DEVICES[0])
+        self.addCleanup(ep.close)
+        info = ep.qp.mlx5_queue_info()
+        self.assertEqual(info.qpn, ep.qp.qp_num)
+        for addr in (
+            info.sq_buf,
+            info.rq_buf,
+            info.sq_dbrec,
+            info.rq_dbrec,
+            info.bf_reg,
+        ):
+            self.assertNotEqual(addr, 0)
+        self.assertEqual(info.sq_dbrec - info.rq_dbrec, 4)
+        self.assertGreater(info.bf_size, 0)
+        self.assertEqual(info.sq_stride, 64)
+        self.assertGreaterEqual(info.sq_wqe_cnt, 32)
+        self.assertEqual(info.sq_wqe_cnt & (info.sq_wqe_cnt - 1), 0)
+        self.assertGreaterEqual(info.rq_wqe_cnt, 32)
+        self.assertGreaterEqual(info.rq_stride, 16)
+        cqns = set()
+        for cq in (info.send_cq, info.recv_cq):
+            self.assertNotEqual(cq.buf, 0)
+            self.assertNotEqual(cq.dbrec, 0)
+            self.assertIn(cq.cqe_size, (64, 128))
+            self.assertGreaterEqual(cq.cqe_cnt, 64)
+            self.assertEqual(cq.cqe_cnt & (cq.cqe_cnt - 1), 0)
+            cqns.add(cq.cqn)
+        self.assertEqual(len(cqns), 2)
+        with self.assertRaisesRegex(RuntimeError, "mlx5_queue_info"):
+            ep.send_cq.poll()
+        with self.assertRaisesRegex(RuntimeError, "mlx5_queue_info"):
+            ep.qp.post_recv(0)
+
     def test_close_order(self):
         ctx = rdma.open_device(DEVICES[0])
         pd = ctx.alloc_pd()

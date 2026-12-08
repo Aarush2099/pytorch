@@ -14,12 +14,14 @@ namespace torch::distributed::rdma {
 
 namespace {
 
-// Symbol versions pin the ABI of each call. IBVERBS_1.1 is the base version,
-// so we do not get the IBVERBS_1.0 compat entry points that have other struct
-// layouts.
+// Symbol versions pin the ABI of each call. IBVERBS_1.1 and MLX5_1.2 are the
+// base versions, so we do not get the IBVERBS_1.0 or MLX5_1.0 compat entry
+// points that have other struct layouts.
 constexpr const char* kVerbsBase = "IBVERBS_1.1";
 constexpr const char* kVerbsRegMrIova2 = "IBVERBS_1.8";
 constexpr const char* kVerbsDmabuf = "IBVERBS_1.12";
+constexpr const char* kMlx5InitObj = "MLX5_1.2";
+constexpr const char* kMlx5IsSupported = "MLX5_1.8";
 
 constexpr unsigned int kWcWithImm = 1 << 1;
 
@@ -56,6 +58,12 @@ struct VerbsLib {
   abi::ibv_mr* (
       *reg_dmabuf_mr)(abi::ibv_pd*, uint64_t, size_t, uint64_t, int, int) =
       nullptr;
+};
+
+struct Mlx5Lib {
+  std::string error;
+  int (*init_obj)(abi::mlx5dv_obj*, uint64_t) = nullptr;
+  bool (*is_supported)(abi::ibv_device*) = nullptr;
 };
 
 template <typename Fn>
@@ -123,6 +131,30 @@ VerbsLib loadVerbs() {
 #endif
 }
 
+Mlx5Lib loadMlx5() {
+  Mlx5Lib lib;
+#ifndef __linux__
+  lib.error = "mlx5 direct verbs are available only on Linux";
+  return lib;
+#else
+  void* h = dlopen("libmlx5.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (h == nullptr) {
+    lib.error = "cannot load libmlx5.so.1 (" + dlerrorString() +
+        "). Install the rdma-core mlx5 provider";
+    return lib;
+  }
+  if (!loadSymbol(h, "mlx5dv_init_obj", kMlx5InitObj, lib.init_obj) ||
+      !loadSymbol(
+          h, "mlx5dv_is_supported", kMlx5IsSupported, lib.is_supported)) {
+    lib.init_obj = nullptr;
+    lib.is_supported = nullptr;
+    lib.error = std::string("libmlx5.so.1 does not have mlx5dv_init_obj@") +
+        kMlx5InitObj + " and mlx5dv_is_supported@" + kMlx5IsSupported;
+  }
+  return lib;
+#endif
+}
+
 const VerbsLib& verbsLib() {
   static const VerbsLib lib = loadVerbs();
   return lib;
@@ -131,6 +163,11 @@ const VerbsLib& verbsLib() {
 const VerbsLib& verbs() {
   const auto& lib = verbsLib();
   TORCH_CHECK(lib.error.empty(), "RDMA is not available: ", lib.error);
+  return lib;
+}
+
+const Mlx5Lib& mlx5Lib() {
+  static const Mlx5Lib lib = loadMlx5();
   return lib;
 }
 
@@ -199,6 +236,10 @@ std::string unavailableReason() {
 
 bool hasDmabuf() {
   return isAvailable() && verbsLib().reg_dmabuf_mr != nullptr;
+}
+
+bool hasMlx5() {
+  return mlx5Lib().error.empty();
 }
 
 std::string QPInfo::toBytes() const {
@@ -726,6 +767,11 @@ void CompletionQueue::removeChild() {
   children_--;
 }
 
+void CompletionQueue::setExternal() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  external_ = true;
+}
+
 int CompletionQueue::cqe() {
   std::lock_guard<std::mutex> lock(mutex_);
   TORCH_CHECK(
@@ -739,6 +785,11 @@ std::vector<WorkCompletion> CompletionQueue::poll(int maxEntries) {
   std::lock_guard<std::mutex> lock(mutex_);
   TORCH_CHECK(
       cq_ != nullptr, context_->name(), ": the completion queue is closed");
+  TORCH_CHECK(
+      !external_,
+      context_->name(),
+      ": cannot poll the completion queue on the host because its mlx5"
+      " queue data was given to the caller (mlx5_queue_info)");
   std::vector<abi::ibv_wc> wcs(maxEntries);
   int n = cq_->context->ops.poll_cq(cq_, maxEntries, wcs.data());
   if (n < 0) {
@@ -930,6 +981,11 @@ void QueuePair::toRts(
 void QueuePair::postSend(abi::ibv_send_wr& wr) {
   std::lock_guard<std::mutex> lock(mutex_);
   abi::ibv_qp* qp = checked();
+  TORCH_CHECK(
+      !external_,
+      deviceName(),
+      ": cannot post on the host because the mlx5 queue data of this queue"
+      " pair was given to the caller (mlx5_queue_info)");
   abi::ibv_send_wr* bad = nullptr;
   int rc = qp->context->ops.post_send(qp, &wr, &bad);
   if (rc != 0) {
@@ -1011,6 +1067,11 @@ void QueuePair::postRecv(
     uint32_t lkey) {
   std::lock_guard<std::mutex> lock(mutex_);
   abi::ibv_qp* qp = checked();
+  TORCH_CHECK(
+      !external_,
+      deviceName(),
+      ": cannot post on the host because the mlx5 queue data of this queue"
+      " pair was given to the caller (mlx5_queue_info)");
   abi::ibv_sge sge{addr, length, lkey};
   abi::ibv_recv_wr wr{};
   wr.wr_id = wrId;
@@ -1021,6 +1082,69 @@ void QueuePair::postRecv(
   if (rc != 0) {
     fail(deviceName(), "ibv_post_recv", errnoOf(rc));
   }
+}
+
+Mlx5QueueInfo QueuePair::mlx5QueueInfo() {
+  const auto& mlx5 = mlx5Lib();
+  if (!mlx5.error.empty()) {
+    throw RdmaError(ENOSYS, deviceName() + ": " + mlx5.error + ".");
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  abi::ibv_qp* qp = checked();
+  // mlx5dv_init_obj does not check the provider, so a QP of another
+  // provider must not get to it.
+  if (!mlx5.is_supported(qp->context->device)) {
+    throw RdmaError(
+        EOPNOTSUPP,
+        deviceName() +
+            ": mlx5dv_is_supported failed: the device does not"
+            " use the mlx5 provider.");
+  }
+  abi::mlx5dv_qp dvQp{};
+  abi::mlx5dv_cq dvSend{};
+  abi::mlx5dv_cq dvRecv{};
+  abi::mlx5dv_obj obj{};
+  obj.qp.in = qp;
+  obj.qp.out = &dvQp;
+  obj.cq.in = sendCq_->handle();
+  obj.cq.out = &dvSend;
+  int rc = mlx5.init_obj(&obj, abi::MLX5DV_OBJ_QP | abi::MLX5DV_OBJ_CQ);
+  if (rc != 0) {
+    fail(deviceName(), "mlx5dv_init_obj (QP and send CQ)", errnoOf(rc));
+  }
+  if (recvCq_ == sendCq_) {
+    dvRecv = dvSend;
+  } else {
+    abi::mlx5dv_obj recvObj{};
+    recvObj.cq.in = recvCq_->handle();
+    recvObj.cq.out = &dvRecv;
+    rc = mlx5.init_obj(&recvObj, abi::MLX5DV_OBJ_CQ);
+    if (rc != 0) {
+      fail(deviceName(), "mlx5dv_init_obj (receive CQ)", errnoOf(rc));
+    }
+  }
+  external_ = true;
+  sendCq_->setExternal();
+  recvCq_->setExternal();
+  auto addr = [](const void* p) { return reinterpret_cast<uint64_t>(p); };
+  auto cqInfo = [&](const abi::mlx5dv_cq& cq) {
+    return Mlx5CqInfo{
+        addr(cq.buf), addr(cq.dbrec), cq.cqe_cnt, cq.cqe_size, cq.cqn};
+  };
+  return Mlx5QueueInfo{
+      qp->qp_num,
+      addr(dvQp.sq.buf),
+      dvQp.sq.wqe_cnt,
+      dvQp.sq.stride,
+      addr(dvQp.rq.buf),
+      dvQp.rq.wqe_cnt,
+      dvQp.rq.stride,
+      addr(dvQp.dbrec + abi::MLX5_SND_DBR),
+      addr(dvQp.dbrec + abi::MLX5_RCV_DBR),
+      addr(dvQp.bf.reg),
+      dvQp.bf.size,
+      cqInfo(dvSend),
+      cqInfo(dvRecv)};
 }
 
 } // namespace torch::distributed::rdma
