@@ -14068,8 +14068,7 @@ class Scheduler:
             # context even when their metadata has a pool.
             if not isinstance(node, NopKernelSchedulerNode):
                 node_mempool = self.node_to_mempool.get(node)
-            # See Note [CUDA MemPool inheritance in subgraphs].
-            if node_mempool is not None and node_mempool != V.graph.inherited_mempool:
+            if node_mempool is not None:
                 # Flush any previously queued wrapper code before entering a pool
                 # that only applies to the current scheduler node. If a stream
                 # context from the previous node is still open, close it first so

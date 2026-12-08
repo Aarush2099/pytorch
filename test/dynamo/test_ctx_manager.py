@@ -2624,16 +2624,16 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(outer_pool.use_count(), 1)
         self.assertEqual(inner_pool.use_count(), 1)
 
+    def _active_pool_addresses(self, pool):
+        return {
+            block["address"]
+            for segment in pool.snapshot(include_traces=False)
+            for block in segment["blocks"]
+            if block["state"] == "active_allocated"
+        }
+
     def _assert_tensor_in_pool(self, tensor, pool):
-        self.assertIn(
-            tensor.data_ptr(),
-            [
-                block["address"]
-                for segment in pool.snapshot(include_traces=False)
-                for block in segment["blocks"]
-                if block["state"] == "active_allocated"
-            ],
-        )
+        self.assertIn(tensor.data_ptr(), self._active_pool_addresses(pool))
 
     @requires_cuda_and_triton
     @parametrize("requires_grad", (False, True))
@@ -2781,14 +2781,9 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
         if use_second_pool:
             self._assert_tensor_in_pool(out, second)
         else:
-            self.assertNotIn(
-                out.data_ptr(),
-                [
-                    block["address"]
-                    for segment in first.snapshot(include_traces=False)
-                    for block in segment["blocks"]
-                ],
-            )
+            self.assertNotIn(out.data_ptr(), self._active_pool_addresses(first))
+        self.assertEqual(first.use_count(), 1)
+        self.assertEqual(second.use_count(), 1)
 
     @requires_cuda_and_triton
     def test_cuda_use_mem_pool_reused_subgraph_passthrough_grad_inductor(self):

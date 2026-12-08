@@ -1004,6 +1004,22 @@ def run_joint_graph_passes_on_hops(
                 f"expected joint_hop_gm to be GraphModule, got {type(joint_hop_gm)}"
             )
 
+        # Save the pool before prepare_for_partitioner rebuilds the joint module.
+        # See Note [CUDA MemPool inheritance in subgraphs].
+        capture_meta = next(
+            (
+                meta
+                for meta in (
+                    fw_hop_gm.meta,
+                    fw_hop_node.meta,
+                    joint_hop_gm.meta,
+                    node.meta,
+                )
+                if "captured_mempool" in meta
+            ),
+            {},
+        )
+
         # Prepare the graph for the partitioner
         joint_hop_gm = prepare_for_partitioner(
             joint_hop_gm, num_fw_inputs, num_fw_outputs
@@ -1033,10 +1049,9 @@ def run_joint_graph_passes_on_hops(
             else:
                 raise
 
-        # See Note [CUDA MemPool inheritance in subgraphs].
-        if "captured_mempool" in fw_hop_gm.meta:
+        if "captured_mempool" in capture_meta:
             for partition in (new_fw_hop_gm, new_bw_hop_gm):
-                partition.meta["captured_mempool"] = fw_hop_gm.meta["captured_mempool"]
+                partition.meta["captured_mempool"] = capture_meta["captured_mempool"]
 
         # Save the new forward and backward graph modules
         new_hop_graphs[identifier].new_fw_hop_gm = new_fw_hop_gm
@@ -1113,6 +1128,10 @@ def run_joint_graph_passes_on_hops(
         # Copy all the fields from the old call_function node. And then override
         # the `val` meta field with the outputs of new_hop_gm.
         new_call_function_node.meta = copy.copy(old_call_function_node.meta)
+        if "captured_mempool" in new_hop_gm.meta:
+            new_call_function_node.meta["captured_mempool"] = new_hop_gm.meta[
+                "captured_mempool"
+            ]
 
         output = new_hop_gm.graph.find_nodes(op="output")[0]
         out_example_vals = [n.meta["val"] if n else None for n in output.args[0]]
