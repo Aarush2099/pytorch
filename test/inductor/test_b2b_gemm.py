@@ -724,7 +724,13 @@ class B2BGEMMTest(TestCase):
             a.fill_(2)
             b.fill_(2)
             c.fill_(2)
-        expected = fn(a.double(), b.double(), c.double()).to(outer_dtype)
+        # Eager bf16 rounds the inner matmul result to bf16 before the outer
+        # matmul, so compare bf16 outer cases against eager rather than fp64.
+        expected = (
+            fn(a, b, c)
+            if outer_dtype == torch.bfloat16
+            else fn(a.double(), b.double(), c.double()).to(outer_dtype)
+        )
 
         with patch(
             "torch._inductor.fx_passes.b2b_gemm.autotune_select_algorithm",
@@ -743,7 +749,7 @@ class B2BGEMMTest(TestCase):
             torch.float32: "tl.float32",
         }
         inner_dot = dot_names[inner_dtype]
-        outer_dot = "tl.float16" if outer_dtype == torch.float16 else "tl.float32"
+        outer_dot = dot_names[outer_dtype]
         self.assertIn(f"INNER_DOT_DTYPE : tl.constexpr = {inner_dot}", code)
         self.assertIn(f"OUTER_DOT_DTYPE : tl.constexpr = {outer_dot}", code)
         loads = (

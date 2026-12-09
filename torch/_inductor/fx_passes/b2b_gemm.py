@@ -618,9 +618,9 @@ def tuned_b2b_gemm(
     inner_dot_dtype = (
         inner_dtype if inner_dtype in (torch.float16, torch.bfloat16) else torch.float32
     )
-    # Keep bf16 outer dot in fp32: casting the fp32 intermediate to bf16 loses
-    # too much precision.
-    outer_dot_dtype = torch.float16 if outer_dtype == torch.float16 else torch.float32
+    outer_dot_dtype = (
+        outer_dtype if outer_dtype in (torch.float16, torch.bfloat16) else torch.float32
+    )
     dot_dtypes = {
         "INNER_DOT_DTYPE": triton_type(inner_dot_dtype),
         "OUTER_DOT_DTYPE": triton_type(outer_dot_dtype),
