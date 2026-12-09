@@ -1,18 +1,22 @@
 # Owner(s): ["oncall: distributed"]
 
 import contextlib
+import copy
 import itertools
 import sys
 from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.nn as nn
 from torch import distributed as dist
 from torch.distributed.fsdp import CPUOffload, FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp._common_utils import clean_tensor_name
 from torch.distributed.fsdp.fully_sharded_data_parallel import (
     BackwardPrefetch,
     ShardingStrategy,
 )
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     DEVICEInitMode,
@@ -300,6 +304,76 @@ class TestGradAcc(FSDPTestContinuous):
             configs=configs.configs,
             use_orig_params=use_orig_params,
         )
+
+    @skip_if_lt_x_gpu(2)
+    def test_grad_acc_frozen_params(self):
+        """
+        Tests gradient accumulation in ``no_sync()`` with frozen parameters
+        under ``use_orig_params=True``, verifying frozen grads stay ``None``
+        without corrupting accumulated gradients of trainable parameters.
+        """
+        self.run_subtests(
+            {
+                "sharding_strategy": [
+                    ShardingStrategy.FULL_SHARD,
+                    ShardingStrategy.SHARD_GRAD_OP,
+                    ShardingStrategy.NO_SHARD,
+                ],
+                "freeze_idx": [0, 1],
+            },
+            self._test_grad_acc_frozen_params,
+        )
+
+    def _test_grad_acc_frozen_params(
+        self,
+        sharding_strategy: ShardingStrategy,
+        freeze_idx: int,
+    ):
+        torch.manual_seed(0)
+        base = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4)).to(device_type)
+        for p in base[freeze_idx].parameters():
+            p.requires_grad = False
+
+        ddp_model = DDP(copy.deepcopy(base), device_ids=[device_type])
+        fsdp_model = FSDP(
+            copy.deepcopy(base),
+            use_orig_params=True,
+            sharding_strategy=sharding_strategy,
+            device_id=torch.device(device_type, self.rank),
+        )
+
+        inputs = []
+        for step in range(3):
+            torch.manual_seed(100 * self.rank + step)
+            inputs.append(torch.randn(2, 4, device=device_type))
+
+        with ddp_model.no_sync():
+            ddp_model(inputs[0]).sum().backward()
+            ddp_model(inputs[1]).sum().backward()
+        ddp_model(inputs[2]).sum().backward()
+
+        with fsdp_model.no_sync():
+            for mb in range(2):
+                fsdp_model(inputs[mb]).sum().backward()
+                for param in fsdp_model.parameters():
+                    if not param.requires_grad:
+                        self.assertIsNone(param.grad)
+                    else:
+                        self.assertIsNotNone(param.grad)
+        fsdp_model(inputs[2]).sum().backward()
+
+        with FSDP.summon_full_params(fsdp_model, with_grads=True):
+            for (n1, p1), (n2, p2) in zip(
+                ddp_model.module.named_parameters(),
+                fsdp_model.named_parameters(),
+                strict=True,
+            ):
+                self.assertEqual(n1, clean_tensor_name(n2))
+                if not p2.requires_grad:
+                    self.assertIsNone(p2.grad)
+                else:
+                    self.assertIsNotNone(p2.grad)
+                    torch.testing.assert_close(p1.grad, p2.grad)
 
 
 instantiate_parametrized_tests(TestGradAcc)

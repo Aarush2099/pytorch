@@ -2062,7 +2062,8 @@ class FlatParamHandle:
         Unflatten the unsharded flat parameter's gradient.
 
         The original parameter variables' gradients are set to be views into
-        the unsharded flat parameter's gradient.
+        the unsharded flat parameter's gradient, except parameters with
+        ``requires_grad=False``, whose gradients are set to ``None``.
         """
         # Expects the gradient to be in `flat_param.grad`
         if self.flat_param.grad is None:
@@ -2079,6 +2080,9 @@ class FlatParamHandle:
                 f"{self.flat_param._fqns[i]} is missing",
             )
             param = getattr(module, param_name)
+            if not param.requires_grad:
+                param.grad = None
+                continue
             if (
                 param.shape != view.shape
                 or param.dtype != view.dtype
@@ -2113,6 +2117,9 @@ class FlatParamHandle:
             )
             param = getattr(module, param_name)
             prim_param = getattr(prim_module, prim_param_name)
+            if not param.requires_grad or prim_param.grad is None:
+                param.grad = None
+                continue
             if (
                 param.shape != prim_param.grad.shape
                 or param.dtype != prim_param.grad.dtype
@@ -2302,6 +2309,11 @@ class FlatParamHandle:
             if self.uses_sharded_strategy or not self._offload_params
             else flat_param._cpu_grad
         )
+        accumulated_grad_in_no_sync = (
+            flat_param.grad is not None
+            and self.uses_sharded_strategy
+            and flat_param.grad.shape == flat_param._unpadded_unsharded_size
+        )
         for i, (
             param,
             (in_shard, offset_in_shard, numel_in_shard, _, _),
@@ -2356,11 +2368,20 @@ class FlatParamHandle:
                 # Skip the writeback check because we do not expose gradients
                 # when we skipped using sharded views
                 continue
-            if param.grad is None and flat_param.grad is not None:
+            if (
+                param.grad is None
+                and flat_param.grad is not None
+                and not accumulated_grad_in_no_sync
+            ):
+                # Only zero at `offset_in_shard` when `flat_param.grad` is sharded
+                # (or `NO_SHARD`). During `no_sync()`, `flat_param.grad` holds an
+                # unsharded gradient, so shard-relative offsets would overwrite
+                # another parameter's accumulated gradient on nonzero ranks.
                 expected_shape = torch.Size([numel_in_shard])
                 self._writeback_tensor(
                     None, flat_param.grad, i, expected_shape, offset_in_shard, False
                 )
+                wroteback = True
             elif param.grad is not None:
                 # For `NO_SHARD` + CPU offloading, `_cpu_grad` is always in
                 # memory and owns the gradient storage, so it will never
@@ -2394,6 +2415,7 @@ class FlatParamHandle:
                     )
                     flat_param.grad = flat_param_grad
                     flat_param_grad = flat_param.grad
+                    wroteback = True
 
         # TODO: If we want to handle shared parameters, we need to re-generate
         # the shared parameter data structures in case sharedness changed.
