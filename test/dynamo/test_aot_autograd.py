@@ -1857,6 +1857,123 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             failures[0], r"___check_storage_overlap_partition\(.*\], \(\), \(.*\)\)"
         )
 
+    def test_input_mutation_in_bw_storage_overlap(self):
+        # buf is mutated only in the backward, so synthetic bases (decided
+        # from forward mutations) must still account for y aliasing buf.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, g):
+                buf, y = ctx.saved_tensors
+                before = y * 1
+                buf.add_(1)
+                return g * 2 + (y - before), None, None
+
+        def f(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def run(fn, aliased):
+            x = torch.ones(4, requires_grad=True)
+            buf = torch.zeros(4)
+            y = buf.view(-1) if aliased else torch.zeros(4)
+            fn(x, buf, y).sum().backward()
+            return x.grad, buf
+
+        for dynamic in (False, True):
+            for first_aliased in (True, False):
+                with self.subTest(dynamic=dynamic, first_aliased=first_aliased):
+                    torch._dynamo.reset()
+                    compiler = CompileCounterWithBackend("aot_eager")
+                    opt_f = torch.compile(f, backend=compiler, dynamic=dynamic)
+                    for aliased in (first_aliased, not first_aliased):
+                        self.assertEqual(run(opt_f, aliased), run(f, aliased))
+                    self.assertEqual(compiler.frame_count, 2)
+
+    @parametrize("forward_mutation", [False, True])
+    def test_input_mutation_in_bw_storage_overlap_with_set_(self, forward_mutation):
+        # The joint trace applies set_() to the fake inputs, making p alias q.
+        # The overlap guard, whether it comes from merge_view_inputs (forward
+        # mutation of a) or from buf's backward mutation, must describe the
+        # inputs as they were before tracing, or it fails on its own frame.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf)
+                return x * 2 + y.sum()
+
+            @staticmethod
+            def backward(ctx, g):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return g * 2, None, None
+
+        def f(x, a, buf, y, p, q):
+            if forward_mutation:
+                a.add_(1)
+            torch.ops.aten.set_.source_Tensor(p, q)
+            return Fn.apply(x, buf, y) + p.sum()
+
+        def make_inputs():
+            buf = torch.zeros(4)
+            x = torch.ones(4, requires_grad=True)
+            return x, torch.zeros(4), buf, buf.view(-1), torch.zeros(4), torch.ones(4)
+
+        compiler = CompileCounterWithBackend("aot_eager")
+        opt_f = torch.compile(f, backend=compiler, fullgraph=True)
+        for _ in range(2):
+            ref_args, args = make_inputs(), make_inputs()
+            f(*ref_args).sum().backward()
+            opt_f(*args).sum().backward()
+            self.assertEqual(ref_args, args)
+            self.assertEqual(ref_args[0].grad, args[0].grad)
+        self.assertEqual(compiler.frame_count, 1)
+
+    def test_input_mutation_in_bw_retrace_static_input_indices(self):
+        # buf.detach() overlaps buf, so the joint trace runs twice. The first
+        # trace shifts static_input_indices for the effect token of
+        # torch.linalg.inv; the retrace must not shift them again.
+        from torch._dynamo.backends.common import aot_autograd
+
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf)
+                return x * 2 + y.sum()
+
+            @staticmethod
+            def backward(ctx, g):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return g * 2, None, None
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.w = torch.nn.Parameter(torch.ones(4))
+
+            def forward(self, x, buf, y, m):
+                return Fn.apply(x * self.w, buf, y) + torch.linalg.inv(m).sum()
+
+        static_input_indices = []
+
+        def fw_compiler(gm, example_inputs):
+            fw_metadata = TracingContext.get().fw_metadata
+            static_input_indices.append(list(fw_metadata.static_input_indices))
+            return gm
+
+        backend = aot_autograd(fw_compiler=fw_compiler, bw_compiler=lambda gm, _: gm)
+        for aliased in (False, True):
+            torch._dynamo.reset()
+            buf = torch.zeros(4)
+            y = buf.detach() if aliased else torch.zeros(4)
+            x = torch.ones(4, requires_grad=True)
+            torch.compile(M(), backend=backend)(x, buf, y, torch.eye(2) * 2)
+        self.assertEqual(static_input_indices[1], static_input_indices[0])
+
     def test_input_mutation_storage_overlap_full_view_recompiles(self):
         def f(field, indices, gain, workspace):
             torch.index_select(field, 0, indices, out=workspace)

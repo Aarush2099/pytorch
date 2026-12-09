@@ -690,6 +690,10 @@ class AOTAutogradCacheDetails(FxGraphHashDetails):
         self.input_storage_overlap = storage_overlap_partition_for_cache_key(
             aot_config, example_inputs
         )
+        # The killswitch decides whether inputs mutated only in the backward get
+        # synthetic bases, and a hit only re-installs the overlap guard while it
+        # is on.
+        self.storage_overlap_partition_guard = _use_storage_overlap_partition_guard()
         self._init_fx_graph_hash_details(gm, example_inputs, fx_config)
 
     def _record_runtime_state(self, gm: torch.fx.GraphModule) -> None:
@@ -1354,10 +1358,12 @@ class AOTAutogradCache(GuardedCache[GenericAOTAutogradResult[Any, Any]]):
             # which is true either way.
             if compiled_fn is not None:
                 log.info("AOTAutograd cache hit for key %s", cache_key)
-                # The trace path emits this guard from merge_view_inputs, which a
+                # The trace path emits this guard during graph capture, which a
                 # cache hit skips.
-                if _use_storage_overlap_partition_guard() and any(
-                    i.mutates_data for i in entry.runtime_metadata.input_info
+                meta = entry.runtime_metadata
+                if _use_storage_overlap_partition_guard() and (
+                    any(i.mutates_data for i in meta.input_info)
+                    or meta.indices_of_inputs_that_requires_grad_with_mutations_in_bw
                 ):
                     add_input_mutation_storage_overlap_partition_guard(aot_config, args)
 

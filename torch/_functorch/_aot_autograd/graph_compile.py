@@ -63,6 +63,11 @@ from .autograd_cache import (
 from .codegen import aggregate_runtime_wrapper_sources
 from .descriptors import AOTOutput, ForwardTokenAOTInput, PlainAOTOutput
 from .graph_capture import aot_dispatch_autograd_graph, aot_dispatch_base_graph
+from .input_output_analysis import (
+    _storage_overlap_partition,
+    _use_storage_overlap_partition_guard,
+    storage_overlap_partition_guard,
+)
 from .logging_utils import get_aot_graph_name, track_graph_compiling
 from .runtime_wrappers import (
     _should_disable_saved_tensors_hooks,
@@ -194,11 +199,30 @@ aten = torch.ops.aten
 DispatchReturn = tuple[Callable[..., Any], ViewAndMutationMeta]
 
 
-def _create_wrappers_for_dispatch(needs_autograd: bool) -> list[CompilerWrapper]:
+def _bw_mutated_inputs_overlapping_other_inputs(
+    aot_state: AOTState, synthetic_base_wrapper: AOTSyntheticBaseWrapper
+) -> list[int]:
     """
-    Wrappers that run on every dispatch function
+    Indices into synthetic_base_wrapper's inputs of the inputs mutated in the
+    backward that overlap another input. aot_state's flat_args and fw_metadata
+    are the wrapper's outputs.
     """
-    return [AOTDedupeWrapper(), AOTSyntheticBaseWrapper(trace_joint=needs_autograd)]
+    fw_metadata = aot_state.fw_metadata
+    bw_mutated = fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw
+    if not bw_mutated:
+        return []
+    tensors = {i: a for i, a in enumerate(aot_state.flat_args) if isinstance(a, Tensor)}
+    indices = list(tensors)
+    groups = _storage_overlap_partition(aot_state.aot_config, list(tensors.values()))
+    overlapping = {indices[j] for group in groups for j in group}
+    result = [i for i in bw_mutated if i in overlapping]
+    if not synthetic_base_wrapper.needs_post_compile:
+        return result
+    # The wrapper's outputs are its synthetic bases followed by its other inputs.
+    num_bases = len(synthetic_base_wrapper.base_groups)
+    if any(i < num_bases for i in result):
+        raise AssertionError(f"synthetic bases mutated only in the backward: {result}")
+    return [synthetic_base_wrapper.other_arg_indices[i - num_bases] for i in result]
 
 
 def aot_stage1_graph_capture(
@@ -222,10 +246,61 @@ def aot_stage1_graph_capture(
         return out, out_descs
 
     aot_config = aot_state.aot_config
+    orig_flat_args = aot_state.flat_args
+    orig_flat_args_descs = aot_state.flat_args_descs
+    orig_fw_metadata = aot_state.fw_metadata
+    # The joint trace updates the metadata in place (static_input_indices for
+    # effect tokens, the backward mutations it finds), so a retrace starts from
+    # a copy taken before it.
+    retrace_fw_metadata = copy.copy(orig_fw_metadata)
+    retrace_fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw = (
+        list(orig_fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw)
+    )
+    tracing_context = TracingContext.try_get()
+    num_aot_guards = (
+        len(tracing_context.guards_context.aotautograd_guards)
+        if tracing_context is not None
+        else 0
+    )
+    # With the killswitch off, backward mutations get neither a retrace nor an
+    # overlap guard. The guard is computed before tracing, which can apply
+    # in-graph input mutations such as set_() to these fake inputs.
+    use_partition_guard = _use_storage_overlap_partition_guard()
+    bw_mutation_guard = (
+        storage_overlap_partition_guard(aot_config, orig_flat_args)
+        if use_partition_guard and aot_state.needs_autograd
+        else None
+    )
+    # A retrace reuses the fake inputs, so it is only sound if the first trace
+    # leaves their aliasing alone, which in-graph set_() and resize_() don't.
+    # Export rejects synthetic bases.
+    can_retrace = (
+        use_partition_guard
+        and not aot_config.is_export
+        and not any(
+            i.mutates_storage_metadata or i.mutation_inductor_storage_resize
+            for i in orig_fw_metadata.input_info
+        )
+    )
 
-    wrappers = _create_wrappers_for_dispatch(aot_state.needs_autograd)
-    flat_fn, aot_state.flat_args, aot_state.flat_args_descs, aot_state.fw_metadata = (
-        pre_compile(
+    # Synthetic bases are decided before the joint trace, from forward-only
+    # mutation info. If the joint trace finds an input mutated in the backward
+    # that overlaps another input, retrace once treating it as mutated so its
+    # aliases are regenerated from a synthetic base. Aliases that can't get a
+    # synthetic base stay separate inputs, so some overlap can remain.
+    inputs_mutated_in_bw: list[int] = []
+    while True:
+        synthetic_base_wrapper = AOTSyntheticBaseWrapper(
+            trace_joint=aot_state.needs_autograd,
+            inputs_mutated_in_bw=inputs_mutated_in_bw,
+        )
+        wrappers: list[CompilerWrapper] = [AOTDedupeWrapper(), synthetic_base_wrapper]
+        (
+            flat_fn,
+            aot_state.flat_args,
+            aot_state.flat_args_descs,
+            aot_state.fw_metadata,
+        ) = pre_compile(
             wrappers,
             orig_flat_fn2,
             aot_state.flat_args,
@@ -233,48 +308,76 @@ def aot_stage1_graph_capture(
             aot_config,
             fw_metadata=aot_state.fw_metadata,
         )
-    )
-    if aot_config.disable_functionalization:
-        # Effect tokens are introduced by FunctionalTensorMode.  The
-        # disable_functionalization path intentionally traces without the
-        # effect-token wrapper, so metadata-discovered tokens must not affect
-        # graph signatures or forward/backward output partitioning.
-        aot_state.fw_metadata.tokens = {}
-        aot_state.fw_metadata.num_backward_tokens = 0
+        if aot_config.disable_functionalization:
+            # Effect tokens are introduced by FunctionalTensorMode.  The
+            # disable_functionalization path intentionally traces without the
+            # effect-token wrapper, so metadata-discovered tokens must not affect
+            # graph signatures or forward/backward output partitioning.
+            aot_state.fw_metadata.tokens = {}
+            aot_state.fw_metadata.num_backward_tokens = 0
 
-    # NB: This is currently only used for backwards, where fwd/bwd
-    # deterministic TLS can be different
-    aot_state.fw_metadata.deterministic = torch.are_deterministic_algorithms_enabled()
-    updated_flat_args: list[Any] | tuple[list[Any], list[Any]]
+        # NB: This is currently only used for backwards, where fwd/bwd
+        # deterministic TLS can be different
+        aot_state.fw_metadata.deterministic = (
+            torch.are_deterministic_algorithms_enabled()
+        )
+        updated_flat_args: list[Any] | tuple[list[Any], list[Any]]
 
-    with maybe_skip_decompose(aot_config) as graph_capture_aot_config:
-        # if config.selective_decompose, skip decomposition and apply selective_decompose
-        # after we get the joint graph. See [Note: Selective Decomposition] for details.
-        if aot_state.needs_autograd and not aot_config.pre_dispatch:
-            # FYI: this being moved to trigger in export is new, seems fine!
-            with dynamo_timed("aot_trace_joint_graph", log_pt2_compile_event=True):
+        with maybe_skip_decompose(aot_config) as graph_capture_aot_config:
+            # if config.selective_decompose, skip decomposition and apply selective_decompose
+            # after we get the joint graph. See [Note: Selective Decomposition] for details.
+            if aot_state.needs_autograd and not aot_config.pre_dispatch:
+                # FYI: this being moved to trigger in export is new, seems fine!
+                with dynamo_timed("aot_trace_joint_graph", log_pt2_compile_event=True):
+                    (
+                        graph,
+                        updated_flat_args,
+                        updated_flat_args_descs,
+                        maybe_subclass_meta,
+                    ) = aot_dispatch_autograd_graph(
+                        flat_fn,
+                        aot_state.flat_args,
+                        aot_state.flat_args_descs,
+                        graph_capture_aot_config,
+                        fw_metadata=aot_state.fw_metadata,
+                    )
+            else:
                 (
                     graph,
                     updated_flat_args,
                     updated_flat_args_descs,
                     maybe_subclass_meta,
-                ) = aot_dispatch_autograd_graph(
+                ) = aot_dispatch_base_graph(
                     flat_fn,
                     aot_state.flat_args,
                     aot_state.flat_args_descs,
                     graph_capture_aot_config,
                     fw_metadata=aot_state.fw_metadata,
                 )
-        else:
-            graph, updated_flat_args, updated_flat_args_descs, maybe_subclass_meta = (
-                aot_dispatch_base_graph(
-                    flat_fn,
-                    aot_state.flat_args,
-                    aot_state.flat_args_descs,
-                    graph_capture_aot_config,
-                    fw_metadata=aot_state.fw_metadata,
-                )
-            )
+
+        # After a retrace, any overlap left is in aliases that merge_view_inputs
+        # couldn't build a synthetic base for.
+        if maybe_subclass_meta is not None or inputs_mutated_in_bw or not can_retrace:
+            break
+        inputs_mutated_in_bw = _bw_mutated_inputs_overlapping_other_inputs(
+            aot_state, synthetic_base_wrapper
+        )
+        if not inputs_mutated_in_bw:
+            break
+        aot_state.flat_args = orig_flat_args
+        aot_state.flat_args_descs = orig_flat_args_descs
+        aot_state.fw_metadata = retrace_fw_metadata
+        if tracing_context is not None:
+            del tracing_context.guards_context.aotautograd_guards[num_aot_guards:]
+
+    # merge_view_inputs only guards input aliasing for forward mutations.
+    has_bw_mutation = bool(
+        aot_state.fw_metadata.indices_of_inputs_that_requires_grad_with_mutations_in_bw
+    )
+    if has_bw_mutation and not any(i.mutates_data for i in orig_fw_metadata.input_info):
+        if tracing_context is not None and bw_mutation_guard is not None:
+            tracing_context.guards_context.aotautograd_guards.append(bw_mutation_guard)
+
     if config.selective_decompose:
         from torch.fx.experimental.proxy_tensor import selective_decompose
         from torch.fx.passes.regional_inductor import _needs_inductor_compile

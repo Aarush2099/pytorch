@@ -238,11 +238,9 @@ def create_synthetic_base_metadata(
                 f"any_leaf={any_leaf} != all_leaf={all_leaf} for outer_indices={outer_indices}"
             )
 
-        mutates_data = (
-            True
-            if len(outer_indices) > 1
-            else m.input_info[outer_indices[0]].mutates_data
-        )
+        # Inputs mutated only in the backward are not mutated in the forward, so
+        # a base made only of those must take the backward-mutation path.
+        mutates_data = any(m.input_info[x].mutates_data for x in outer_indices)
         mutates_metadata = (
             False
             if len(outer_indices) > 1
@@ -586,27 +584,24 @@ def storage_overlap_partition_for_cache_key(
     return storage_groups, _storage_overlap_partition(aot_config, tensors)
 
 
-def add_input_mutation_storage_overlap_partition_guard(
+def storage_overlap_partition_guard(
     aot_config: AOTConfig,
     fwd_inputs: list[Any],
-) -> None:
+) -> StorageOverlapPartition | None:
     """
-    Guards that the storage groups and storage-overlap partition of the tensor
-    inputs match the ones seen at compile time. Only tensor inputs with a local
-    or global Dynamo source are covered, deduplicated by source. Callers must
-    only call this for graphs that mutate input data; the guard is emitted on
-    both the trace path and on AOTAutogradCache hits.
+    A guard that the storage groups and storage-overlap partition of the tensor
+    inputs match the ones they have now. Only tensor inputs with a local or
+    global Dynamo source are covered, deduplicated by source.
     """
-    tracing_context = torch._guards.TracingContext.try_get()
-    if tracing_context is None:
-        return
+    if torch._guards.TracingContext.try_get() is None:
+        return None
 
     arg_sources = aot_config.aot_autograd_arg_pos_to_source
     # AOTDedupeWrapper drops duplicated inputs but not their sources, so the
     # positions no longer line up. Such graphs get no overlap guard at all:
     # compute_overlapping_inputs skips StorageOverlap when this guard is on.
     if not arg_sources or len(arg_sources) != len(fwd_inputs):
-        return
+        return None
 
     sources = [None if s is None else _guardable_source(s) for s in arg_sources]
     tensor_indices: list[int] = []
@@ -628,16 +623,29 @@ def add_input_mutation_storage_overlap_partition_guard(
         selected_sources.append(source)
         seen_sources.add(source)
     if len(tensor_indices) <= 1:
-        return
+        return None
     selected_inputs = [fwd_inputs[i] for i in tensor_indices]
     storage_groups = _shared_storage_groups(selected_inputs)
     partition: tuple[tuple[int, ...], ...] = ()
     # Only views of one storage can overlap.
     if storage_groups:
         partition = _storage_overlap_partition(aot_config, selected_inputs)
-    tracing_context.guards_context.aotautograd_guards.append(
-        StorageOverlapPartition(selected_sources, partition, storage_groups)
-    )
+    return StorageOverlapPartition(selected_sources, partition, storage_groups)
+
+
+def add_input_mutation_storage_overlap_partition_guard(
+    aot_config: AOTConfig,
+    fwd_inputs: list[Any],
+) -> None:
+    """
+    Emits storage_overlap_partition_guard. Callers must only call this for
+    graphs that mutate input data, in the forward or the backward; the guard is
+    emitted on both the trace path and on AOTAutogradCache hits.
+    """
+    guard = storage_overlap_partition_guard(aot_config, fwd_inputs)
+    if guard is not None:
+        guards_context = torch._guards.TracingContext.get().guards_context
+        guards_context.aotautograd_guards.append(guard)
 
 
 def _graph_input_names(gm: torch.fx.GraphModule) -> list[str]:
